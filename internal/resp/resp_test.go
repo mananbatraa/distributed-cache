@@ -221,3 +221,71 @@ func FuzzReadCommand(f *testing.F) {
 		}
 	})
 }
+
+// loopReader replays the same bytes forever.
+type loopReader struct {
+	data []byte
+	off  int
+}
+
+func (l *loopReader) Read(p []byte) (int, error) {
+	n := 0
+	for n < len(p) {
+		c := copy(p[n:], l.data[l.off:])
+		n += c
+		l.off = (l.off + c) % len(l.data)
+	}
+	return n, nil
+}
+
+func BenchmarkReadCommand(b *testing.B) {
+	cmd := []byte("*3\r\n$3\r\nSET\r\n$16\r\nkey:000000012345\r\n$64\r\n" + strings.Repeat("v", 64) + "\r\n")
+	r := NewReader(&loopReader{data: cmd})
+	b.ReportAllocs()
+	b.SetBytes(int64(len(cmd)))
+	for b.Loop() {
+		if _, err := r.ReadCommand(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// FuzzCommandArrayMatchesReadValue checks the allocation-light command
+// decoder against the general value decoder on the same input.
+func FuzzCommandArrayMatchesReadValue(f *testing.F) {
+	for _, s := range []string{
+		"*1\r\n$4\r\nPING\r\n", "*2\r\n$3\r\nGET\r\n$1\r\nk\r\n", "*-1\r\n", "*0\r\n",
+		"*1\r\n:1\r\n", "*1\r\n$-1\r\n", "*2\r\n$1\r\na\r\n$2\r\nb\r\n", "*1\r\n$01\r\nx\r\n",
+	} {
+		f.Add([]byte(s))
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		if len(data) == 0 || data[0] != '*' {
+			return
+		}
+		args, errFast := NewReader(bytes.NewReader(data)).ReadCommand()
+		v, errSlow := NewReader(bytes.NewReader(data)).ReadValue()
+		if errSlow == nil && !v.Null {
+			for _, a := range v.Array {
+				if a.Type != BulkString || a.Null {
+					errSlow = protoErr("expected bulk string in command array")
+					break
+				}
+			}
+		}
+		if (errFast == nil) != (errSlow == nil) {
+			t.Fatalf("fast err %v, slow err %v", errFast, errSlow)
+		}
+		if errFast != nil {
+			return
+		}
+		if len(args) != len(v.Array) {
+			t.Fatalf("fast %d args, slow %d", len(args), len(v.Array))
+		}
+		for i := range args {
+			if !bytes.Equal(args[i], v.Array[i].Str) {
+				t.Fatalf("arg %d: %q vs %q", i, args[i], v.Array[i].Str)
+			}
+		}
+	})
+}

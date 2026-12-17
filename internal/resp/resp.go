@@ -104,21 +104,84 @@ func (r *Reader) ReadCommand() ([][]byte, error) {
 	if b[0] != byte(Array) {
 		return r.readInline()
 	}
-	v, err := r.ReadValue()
+	return r.readCommandArray()
+}
+
+// readCommandArray decodes "*N" followed by N bulk strings straight into
+// an argument slice, without building intermediate Values. Each argument
+// gets its own allocation because handlers may keep it (a SET value is
+// stored as is).
+func (r *Reader) readCommandArray() ([][]byte, error) {
+	line, err := r.readLine(MaxInlineLen)
 	if err != nil {
 		return nil, err
 	}
-	if v.Null {
+	n, ok := parseLen(line[1:])
+	if !ok || n < -1 || n > MaxArrayLen {
+		return nil, protoErr("invalid array length %q", line[1:])
+	}
+	if n <= 0 {
 		return nil, nil
 	}
-	args := make([][]byte, len(v.Array))
-	for i, a := range v.Array {
-		if a.Type != BulkString || a.Null {
+	args := make([][]byte, n)
+	for i := range args {
+		line, err := r.readLine(MaxInlineLen)
+		if err != nil {
+			return nil, err
+		}
+		if len(line) == 0 || line[0] != byte(BulkString) {
 			return nil, protoErr("expected bulk string in command array")
 		}
-		args[i] = a.Str
+		size, ok := parseLen(line[1:])
+		if !ok || size < 0 || size > MaxBulkLen {
+			if ok && size == -1 {
+				return nil, protoErr("expected bulk string in command array")
+			}
+			return nil, protoErr("invalid bulk length %q", line[1:])
+		}
+		if args[i], err = r.readBulkBody(size); err != nil {
+			return nil, err
+		}
 	}
 	return args, nil
+}
+
+// parseLen parses a RESP length: an optional minus sign and up to 18
+// digits, so it cannot overflow.
+func parseLen(b []byte) (int, bool) {
+	neg := len(b) > 0 && b[0] == '-'
+	if neg {
+		b = b[1:]
+	}
+	if len(b) == 0 || len(b) > 18 {
+		return 0, false
+	}
+	n := 0
+	for _, c := range b {
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		n = n*10 + int(c-'0')
+	}
+	if neg {
+		n = -n
+	}
+	return n, true
+}
+
+// readBulkBody reads n bytes plus the CRLF that ends a bulk string.
+func (r *Reader) readBulkBody(n int) ([]byte, error) {
+	buf := make([]byte, n+2)
+	if _, err := io.ReadFull(r.r, buf); err != nil {
+		if errors.Is(err, io.EOF) {
+			err = io.ErrUnexpectedEOF
+		}
+		return nil, err
+	}
+	if buf[n] != '\r' || buf[n+1] != '\n' {
+		return nil, protoErr("bulk string not terminated by CRLF")
+	}
+	return buf[:n:n], nil
 }
 
 func (r *Reader) readInline() ([][]byte, error) {
@@ -190,9 +253,26 @@ func splitInline(line []byte) ([][]byte, error) {
 }
 
 // readLine reads up to CRLF (a bare LF is tolerated, like Redis inline
-// parsing) and returns the line without the terminator.
+// parsing) and returns the line without the terminator. The result may
+// point into the read buffer: it is only valid until the next read.
 func (r *Reader) readLine(limit int) ([]byte, error) {
-	var line []byte
+	line, err := r.r.ReadSlice('\n')
+	if err == nil {
+		if len(line) > limit {
+			return nil, protoErr("line too long")
+		}
+		return trimEOL(line), nil
+	}
+	line = append([]byte(nil), line...)
+	if !errors.Is(err, bufio.ErrBufferFull) {
+		if errors.Is(err, io.EOF) && len(line) > 0 {
+			return nil, io.ErrUnexpectedEOF
+		}
+		return nil, err
+	}
+	if len(line) > limit {
+		return nil, protoErr("line too long")
+	}
 	for {
 		chunk, err := r.r.ReadSlice('\n')
 		line = append(line, chunk...)
@@ -213,11 +293,15 @@ func (r *Reader) readLine(limit int) ([]byte, error) {
 	if len(line) > limit {
 		return nil, protoErr("line too long")
 	}
+	return trimEOL(line), nil
+}
+
+func trimEOL(line []byte) []byte {
 	line = line[:len(line)-1]
 	if n := len(line); n > 0 && line[n-1] == '\r' {
 		line = line[:n-1]
 	}
-	return line, nil
+	return line
 }
 
 // ReadValue reads one RESP value of any type.
@@ -250,27 +334,21 @@ func (r *Reader) readValue(depth int) (Value, error) {
 		}
 		return Value{Type: Integer, Int: n}, nil
 	case BulkString:
-		n, err := strconv.Atoi(string(body))
-		if err != nil || n < -1 || n > MaxBulkLen {
+		n, ok := parseLen(body)
+		if !ok || n < -1 || n > MaxBulkLen {
 			return Value{}, protoErr("invalid bulk length %q", body)
 		}
 		if n == -1 {
 			return Value{Type: BulkString, Null: true}, nil
 		}
-		buf := make([]byte, n+2)
-		if _, err := io.ReadFull(r.r, buf); err != nil {
-			if errors.Is(err, io.EOF) {
-				err = io.ErrUnexpectedEOF
-			}
+		buf, err := r.readBulkBody(n)
+		if err != nil {
 			return Value{}, err
 		}
-		if buf[n] != '\r' || buf[n+1] != '\n' {
-			return Value{}, protoErr("bulk string not terminated by CRLF")
-		}
-		return Value{Type: BulkString, Str: buf[:n:n]}, nil
+		return Value{Type: BulkString, Str: buf}, nil
 	case Array:
-		n, err := strconv.Atoi(string(body))
-		if err != nil || n < -1 || n > MaxArrayLen {
+		n, ok := parseLen(body)
+		if !ok || n < -1 || n > MaxArrayLen {
 			return Value{}, protoErr("invalid array length %q", body)
 		}
 		if n == -1 {
