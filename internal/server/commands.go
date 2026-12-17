@@ -28,8 +28,8 @@ func registerBuiltins(s *Server) {
 		{Name: "select", Arity: 2, Handler: cmdSelect},
 		{Name: "client", Arity: -2, Handler: cmdClient},
 		{Name: "command", Arity: -1, Handler: cmdCommand},
-		{Name: "readonly", Arity: 1, Handler: cmdOK},
-		{Name: "readwrite", Arity: 1, Handler: cmdOK},
+		{Name: "readonly", Arity: 1, Handler: func(c *Conn, _ [][]byte) { c.readonly = true; c.w.OK() }},
+		{Name: "readwrite", Arity: 1, Handler: func(c *Conn, _ [][]byte) { c.readonly = false; c.w.OK() }},
 		// server
 		{Name: "info", Arity: -1, Handler: cmdInfo},
 		{Name: "dbsize", Arity: 1, Handler: cmdDBSize},
@@ -101,8 +101,6 @@ func cmdQuit(c *Conn, _ [][]byte) {
 	c.w.OK()
 	c.quit = true
 }
-
-func cmdOK(c *Conn, _ [][]byte) { c.w.OK() }
 
 // cmdHello only speaks RESP2. Clients such as go-redis send HELLO 3 first
 // and fall back to RESP2 when it fails with NOPROTO.
@@ -703,7 +701,7 @@ func cmdMSetNX(c *Conn, args [][]byte) {
 
 func incrCmd(sign int64, withArg bool) func(*Conn, [][]byte) {
 	return func(c *Conn, args [][]byte) {
-		delta := int64(1)
+		delta := sign
 		if withArg {
 			n, err := strconv.ParseInt(string(args[2]), 10, 64)
 			if err != nil {
@@ -718,8 +716,6 @@ func incrCmd(sign int64, withArg bool) func(*Conn, [][]byte) {
 				n = -n
 			}
 			delta = n
-		} else {
-			delta = sign
 		}
 		v, err := c.srv.store.IncrBy(string(args[1]), delta)
 		if err != nil {

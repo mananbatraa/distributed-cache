@@ -28,9 +28,11 @@ const RedisCompatVersion = "7.2.0"
 
 // Router decides which node serves a key. Locate returns local=true when
 // this node may serve the key for the given access; otherwise addr is the
-// node to redirect the client to. A nil Router means single-node mode.
+// node to redirect the client to. replicaOK is set for reads on
+// connections that sent READONLY, which replicas may serve (Redis Cluster
+// semantics). A nil Router means single-node mode.
 type Router interface {
-	Locate(key []byte, write bool) (addr string, local bool)
+	Locate(key []byte, write, replicaOK bool) (addr string, local bool)
 }
 
 // Observer receives per-command measurements (Prometheus in production).
@@ -229,6 +231,7 @@ type Conn struct {
 	created  time.Time
 	quit     bool
 	hijacked bool
+	readonly bool // READONLY was sent: reads may be served by a replica
 	lastCmd  string
 }
 
@@ -359,13 +362,14 @@ func (s *Server) dispatch(c *Conn, args [][]byte) {
 		c.w.Error(fmt.Sprintf("ERR wrong number of arguments for '%s' command", cmd.Name))
 		return
 	}
-	if cmd.Write && s.readOnly.Load() {
+	// In cluster mode keyed writes are redirected to the primary instead.
+	if cmd.Write && s.readOnly.Load() && (s.router == nil || len(cmd.keys(args)) == 0) {
 		c.w.Error("READONLY You can't write against a read only replica.")
 		return
 	}
 	if r := s.router; r != nil {
 		if keys := cmd.keys(args); len(keys) > 0 {
-			if !s.route(c, r, keys, cmd.Write) {
+			if !s.route(c, r, keys, cmd.Write, c.readonly && !cmd.Write) {
 				return
 			}
 		}
@@ -377,10 +381,10 @@ func (s *Server) dispatch(c *Conn, args [][]byte) {
 
 // route checks that every key is served here. It writes MOVED or CROSSSLOT
 // and returns false otherwise.
-func (s *Server) route(c *Conn, r Router, keys [][]byte, write bool) bool {
-	firstAddr, firstLocal := r.Locate(keys[0], write)
+func (s *Server) route(c *Conn, r Router, keys [][]byte, write, replicaOK bool) bool {
+	firstAddr, firstLocal := r.Locate(keys[0], write, replicaOK)
 	for _, k := range keys[1:] {
-		addr, local := r.Locate(k, write)
+		addr, local := r.Locate(k, write, replicaOK)
 		if local != firstLocal || addr != firstAddr {
 			c.w.Error("CROSSSLOT Keys in request don't hash to the same node (use {hash tags})")
 			return false

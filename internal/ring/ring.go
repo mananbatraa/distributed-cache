@@ -5,10 +5,19 @@
 // hash. Adding or removing one of N nodes moves only about 1/N of the keys,
 // and virtual nodes keep the per-node share close to even.
 //
-// Keys may contain a Redis-style hash tag: if a key has a non-empty
-// substring between the first '{' and the next '}', only that substring is
-// hashed, so "{user:42}:profile" and "{user:42}:cart" live on the same node
-// and can be used together in multi-key commands.
+// Keys are first mapped to one of the 16384 Redis Cluster hash slots
+// (CRC16 of the key or of its {hash tag}), and slot s sits at position
+// s<<50 on the circle, i.e. slots are laid out in order around the ring.
+// Ownership is therefore decided per slot, and each arc between two
+// virtual-node points is one contiguous slot range. That keeps the ring a
+// classic consistent-hash ring while letting dcache describe its layout to
+// standard Redis Cluster clients (CLUSTER SLOTS / CLUSTER SHARDS), so
+// go-redis' ClusterClient and redis-cli -c route keys without any
+// dcache-specific code.
+//
+// Hash tags work as in Redis Cluster: "{user:42}:profile" and
+// "{user:42}:cart" hash to the same slot, hence the same node, and can be
+// used together in multi-key commands.
 //
 // The ring is immutable; Add and Remove return a new ring, so readers never
 // need a lock.
@@ -34,9 +43,10 @@ type point struct {
 
 // Ring maps keys to node IDs.
 type Ring struct {
-	vnodes int
-	points []point  // sorted by hash
-	nodes  []string // sorted node IDs
+	vnodes    int
+	points    []point  // sorted by hash
+	nodes     []string // sorted node IDs
+	slotOwner []uint16 // index into nodes for each slot; nil for an empty ring
 }
 
 // New returns a ring with the given nodes. vnodes <= 0 means DefaultVNodes.
@@ -73,6 +83,16 @@ func (r *Ring) with(nodes []string) *Ring {
 		}
 		return a.node < b.node
 	})
+	if len(nodes) > 0 {
+		idx := make(map[string]uint16, len(nodes))
+		for i, n := range nodes {
+			idx[n] = uint16(i)
+		}
+		nr.slotOwner = make([]uint16, SlotCount)
+		for s := range SlotCount {
+			nr.slotOwner[s] = idx[nr.ownerOfHash(SlotHash(s))]
+		}
+	}
 	return nr
 }
 
@@ -118,8 +138,15 @@ func (r *Ring) Equal(o *Ring) bool {
 	return o != nil && r.vnodes == o.vnodes && slices.Equal(r.nodes, o.nodes)
 }
 
-// HashKey hashes a key, honouring hash tags.
-func HashKey(key []byte) uint64 { return xxhash.Sum64(HashTag(key)) }
+// slotShift spreads the 16384 slots evenly over the 64-bit circle.
+const slotShift = 64 - 14
+
+// SlotHash is the ring position of a slot: slots are laid out in order, so
+// the arc owned by a virtual node is a contiguous slot range.
+func SlotHash(slot int) uint64 { return uint64(slot)<<slotShift | 1<<(slotShift-1) }
+
+// HashKey is the ring position of a key.
+func HashKey(key []byte) uint64 { return SlotHash(Slot(key)) }
 
 // HashTag returns the part of key that is hashed: the content of the first
 // {...} if it is non-empty, otherwise the whole key (Redis Cluster rules).
@@ -141,9 +168,41 @@ func HashTag(key []byte) []byte {
 	return key
 }
 
-// Owner returns the node that owns key, or "" for an empty ring.
+// Owner returns the node that owns key, or "" for an empty ring. It is a
+// table lookup: O(1) after hashing the key.
 func (r *Ring) Owner(key []byte) string {
-	return r.ownerOfHash(HashKey(key))
+	return r.SlotOwner(Slot(key))
+}
+
+// SlotOwner returns the node that owns a slot, or "" for an empty ring.
+func (r *Ring) SlotOwner(slot int) string {
+	if r.slotOwner == nil {
+		return ""
+	}
+	return r.nodes[r.slotOwner[slot]]
+}
+
+// SlotRange is an inclusive range of slots owned by one node.
+type SlotRange struct {
+	Start, End int
+	Node       string
+}
+
+// SlotRanges returns the ring as contiguous slot ranges in slot order.
+func (r *Ring) SlotRanges() []SlotRange {
+	if r.slotOwner == nil {
+		return nil
+	}
+	var out []SlotRange
+	for s := 0; s < SlotCount; s++ {
+		n := r.nodes[r.slotOwner[s]]
+		if len(out) > 0 && out[len(out)-1].Node == n {
+			out[len(out)-1].End = s
+			continue
+		}
+		out = append(out, SlotRange{Start: s, End: s, Node: n})
+	}
+	return out
 }
 
 // OwnerString is Owner for string keys.

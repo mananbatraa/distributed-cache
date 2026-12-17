@@ -158,6 +158,44 @@ func TestSlotMatchesRedisCluster(t *testing.T) {
 	}
 }
 
+func TestSlotRangesCoverEverySlotOnce(t *testing.T) {
+	r := New(DefaultVNodes, "a", "b", "c")
+	ranges := r.SlotRanges()
+	next := 0
+	for _, rg := range ranges {
+		if rg.Start != next || rg.End < rg.Start {
+			t.Fatalf("gap or overlap at %+v (expected start %d)", rg, next)
+		}
+		for s := rg.Start; s <= rg.End; s++ {
+			if r.SlotOwner(s) != rg.Node {
+				t.Fatalf("slot %d owner mismatch", s)
+			}
+		}
+		next = rg.End + 1
+	}
+	if next != SlotCount {
+		t.Fatalf("ranges end at %d", next)
+	}
+	// Ranges are arcs between vnode points, so there are at most
+	// nodes*vnodes of them (plus one for the wraparound).
+	if len(ranges) > 3*DefaultVNodes+1 {
+		t.Fatalf("%d ranges", len(ranges))
+	}
+	if New(8).SlotRanges() != nil {
+		t.Fatal("empty ring has no ranges")
+	}
+}
+
+func TestOwnerMatchesRingWalk(t *testing.T) {
+	r := New(DefaultVNodes, "a", "b", "c", "d")
+	for i := range 2000 {
+		k := []byte(fmt.Sprint("key", i))
+		if r.Owner(k) != r.ownerOfHash(HashKey(k)) {
+			t.Fatal("slot table disagrees with ring walk")
+		}
+	}
+}
+
 func BenchmarkOwner(b *testing.B) {
 	r := New(DefaultVNodes, "n1", "n2", "n3", "n4", "n5", "n6")
 	key := []byte("user:1234567")

@@ -136,7 +136,7 @@ func TestGoRedisBasicCommands(t *testing.T) {
 	if n, _ := c.Del(ctx, "a", "nope").Result(); n != 1 {
 		t.Fatal("del")
 	}
-	if v, _ := c.GetSet(ctx, "b", "3").Result(); v != "2" {
+	if v, _ := c.Do(ctx, "GETSET", "b", "3").Text(); v != "2" {
 		t.Fatal("getset")
 	}
 	if v, _ := c.GetDel(ctx, "b").Result(); v != "3" {
@@ -201,7 +201,7 @@ func TestGoRedisTTLCommands(t *testing.T) {
 	if _, err := c.Get(ctx, "short").Result(); !errors.Is(err, redis.Nil) {
 		t.Fatal("key did not expire")
 	}
-	c.SetEx(ctx, "ex", "v", time.Minute)
+	c.Do(ctx, "SETEX", "ex", "60", "v")
 	if d, _ := c.TTL(ctx, "ex").Result(); d != time.Minute {
 		t.Fatal("setex")
 	}
@@ -392,7 +392,7 @@ func TestReadOnlyRejectsWrites(t *testing.T) {
 
 type fakeRouter struct{ owner map[string]string }
 
-func (f fakeRouter) Locate(key []byte, _ bool) (string, bool) {
+func (f fakeRouter) Locate(key []byte, _, _ bool) (string, bool) {
 	addr := f.owner[string(key)]
 	return addr, addr == ""
 }
