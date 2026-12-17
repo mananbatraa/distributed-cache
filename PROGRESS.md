@@ -49,13 +49,34 @@ Done:
 
 Test status: 98 top-level Go tests + 2 fuzz targets passing with -race, golangci-lint v2.16 clean.
 
+## Run 3 (Dec 17, 11:50 PM IST): final polish
+
+Done:
+- `internal/clock`: cached millisecond clock refreshed every 1 ms (atomic load, ~1 ns vs ~60 ns for
+  time.Now on this VM); the node's store uses it. The server reads the real clock once per command
+  (latency measured from the previous command's end within a pipelined batch) and collects key arguments
+  into a per-connection buffer. Interleaved A/B: ~11% less time per command in BenchmarkPipelinedSetGet.
+- SDK: retry loop instead of one redirect: follows chained MOVED, retries I/O / CLUSTERDOWN / READONLY with
+  10 ms doubling backoff (cap 200 ms), `Options.MaxRetries` (default 4, negative disables), `Stats.Retries`.
+  Before: 7 errors in 11M requests across a primary kill; after: 0 errors (12M and 10.7M request runs).
+- `internal/loadgen` + `cmd/dcache-bench`: SDK-based load generator (workers, read ratio, uniform/Zipf keys,
+  TTL, prefill, request or time bound), log-linear latency histogram (1.6% precision), text or JSON output.
+  Built into the Docker image; `docker compose run --rm bench ...` (tools profile).
+- Grafana 12 in the compose monitoring profile with a provisioned 20-panel dashboard
+  (deploy/grafana); screenshot of a live failover under load in docs/grafana-dashboard.png and the README.
+- README: SDK benchmark table (1 node / 3 local nodes / compose 3+3 on one 4-CPU VM, explained as a
+  cost-of-distribution measurement), design notes on the cached clock and SDK retries, Grafana section.
+
+Test status: 120 top-level Go tests + 3 fuzz targets passing with -race (`go test -race ./...`),
+golangci-lint v2.16 clean, Go benchmarks smoke-run OK. Compose cluster verified by hand with the new image
+(bench + Grafana + two primary kills under load).
+
 ## Next steps
 
-1. Tail latency: p99 under pipelining is still 2.5-4x Redis. CPU profile shows time.Now (latency histogram
-   + store clock) at ~13% of the in-process benchmark: consider a cached millisecond clock for the store and
-   sampling the per-command histogram. Then GOGC / GOMEMLIMIT tuning.
-2. replid2: let replicas of a failed primary partial-resync from the promoted replica (needs the replica to
-   keep its own backlog of the stream it applied).
-3. Grafana dashboard for the compose monitoring profile; README screenshot.
-4. Benchmark with the Go SDK / a Go load tool (multi-node scaling: 1 vs 3 vs 6 nodes) and add a table.
-5. Optional: hash type (HSET/HGET) since redis-benchmark's default suite uses it; WAIT for sync replication.
+1. replid2: let replicas of a failed primary partial-resync from the promoted replica (needs the replica to
+   keep its own backlog of the stream it applied); today they full-sync after a failover.
+2. Failover detection time dominates the dip in the dashboard (fail timeout 3s): consider a faster
+   suspicion path (a primary's replica losing its link + peers agreeing) to cut it.
+3. Tail latency under pipelining is still a few x Redis: try GOGC / GOMEMLIMIT tuning and sampling the
+   per-command histogram.
+4. Optional: hash type (HSET/HGET); WAIT for synchronous replication.

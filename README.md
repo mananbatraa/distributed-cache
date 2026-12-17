@@ -28,9 +28,19 @@ unchanged, and that scales out over a cluster of nodes:
 - **TTL expiry, lazy and active**: expired keys vanish on access and a
   background sampler reclaims keys nobody reads again.
 - **Go client SDK** (`pkg/client`) that builds the same ring locally and sends
-  each request straight to the owning node.
-- **Prometheus metrics**, a 6-node docker-compose cluster, and benchmarks
-  against real Redis.
+  each request straight to the owning node, following chained `MOVED`
+  redirects and retrying transient failures with backoff during failovers.
+- **Prometheus metrics and a Grafana dashboard**, a 6-node docker-compose
+  cluster, benchmarks against real Redis, and `dcache-bench`, a Go load
+  generator (read/write mix, Zipf-skewed keys, latency percentiles).
+
+![Grafana dashboard: a 6-node cluster under 50k ops/s while node3 is killed and replica3 takes over](docs/grafana-dashboard.png)
+
+*The provisioned Grafana dashboard during a `dcache-bench` run (32 clients,
+85% reads, Zipf keys, 30 s TTLs). At 18:48:20 `node3` is killed: traffic dips
+while the failure detector waits out its timeout, `replica3` is promoted, and
+the load generator finishes 10.7M requests with zero errors; `node3` then
+rejoins as a replica.*
 
 ## Quick start
 
@@ -49,7 +59,8 @@ docker compose kill node1          # crash a primary ...
 docker compose run --rm cli redis-cli -h node2 cluster nodes        # ... replica1 is now master
 docker compose start node1         # node1 comes back as a replica of replica1
 
-docker compose --profile monitoring up -d prometheus   # http://localhost:9090
+docker compose --profile monitoring up -d   # Prometheus :9090, Grafana :3000 (dashboard "dcache cluster")
+docker compose run --rm bench -duration 30s -clients 32 -read 0.9 -zipf 1.1
 ```
 
 `scripts/compose-smoke.sh` runs all of this as an automated test (CI runs it).
@@ -144,7 +155,10 @@ flowchart TB
 | `internal/replication` | PSYNC full sync + change stream, backlog + partial resync, ACK lag, `REPLICAOF`, `ROLE` |
 | `internal/metrics` | Prometheus counters, latency histograms, scrape-time gauges |
 | `internal/node` | wires a process together (used by the binary and integration tests) |
-| `pkg/client` | Go SDK with client-side ring routing |
+| `internal/clock` | cached millisecond clock (one atomic load instead of a clock read per command) |
+| `internal/loadgen` | load generator core: workers, uniform/Zipf keys, log-linear latency histogram |
+| `pkg/client` | Go SDK with client-side ring routing, redirects and retries |
+| `cmd/dcache`, `cmd/dcache-bench` | the server binary and the SDK-based load generator |
 
 ## Design decisions
 
@@ -216,6 +230,28 @@ the key if the owner does not have it yet, so a value written on the new
 owner after the ring changed is never overwritten. The local copy is then
 deleted only if it was not modified in the meantime.
 
+**A cached clock on the request path.** The store needs the time on every
+command (TTL checks, LRU access stamps), and a CPU profile of the pipelined
+benchmark showed clock reads at about 10% of the time on this VM. Like Redis,
+which caches `mstime()` per event-loop iteration, the store reads a
+millisecond clock that a goroutine refreshes every millisecond (an atomic load,
+~1 ns versus ~60 ns for `time.Now()` here), and the server reads the real
+clock once per command for its latency histogram, measuring each command from
+the end of the previous one in a pipelined batch. Together they cut about 11%
+off `BenchmarkPipelinedSetGet` (interleaved A/B runs on the same VM; absolute
+numbers on this shared VM move by more than that between sessions). The cost is that TTLs are judged against a clock
+that may lag by a millisecond or so, well inside Redis' own expiry precision.
+
+**SDK retries during failover.** While a primary is being replaced, a slot can
+move more than once before the client's topology catches up (old primary
+gone, `CLUSTERDOWN`, then the promoted replica). The SDK follows each `MOVED`
+immediately and retries I/O errors and `CLUSTERDOWN` against a refreshed
+topology with 10 ms doubling backoff, up to `MaxRetries` (default 4). With
+only one redirect followed, a 4-minute failover run under load saw 7 failed
+requests out of 11M; with the retry loop the same run saw none. Like any Redis
+client, a write whose connection broke mid-request may be applied twice, so
+retried `INCR`s are at-least-once.
+
 ### Consistency trade-offs (it is a cache)
 
 - Replication is asynchronous: a primary crash can lose its last
@@ -269,6 +305,13 @@ lists them all.
 `dcache_replication_partial_syncs_total` (and `served_*` on primaries), plus Go
 runtime and process metrics. `INFO` reports the same figures in Redis format.
 
+`docker compose --profile monitoring up -d` also starts Grafana on
+<http://localhost:3000> (anonymous viewer) with a provisioned dashboard,
+[deploy/grafana/dashboards/dcache.json](deploy/grafana/dashboards/dcache.json):
+throughput, hit ratio, per-command p99, memory against `maxmemory`, evictions
+and expirations, which node is primary over time, replication lag, and
+failover / rebalancing events (screenshot at the top).
+
 ## Benchmarks
 
 `bench/run.sh` starts a real Redis and dcache side by side and runs
@@ -308,6 +351,34 @@ which `SET` keeps as the stored value.
 
 Go micro-benchmarks: `go test ./internal/... -run '^$' -bench .`
 
+### Through the Go SDK (`dcache-bench`)
+
+`dcache-bench` drives the cluster through the SDK (direct routing, no
+redirects) with a read/write mix and reports percentiles from a log-linear
+histogram (1.6% precision). 32 clients, 100k keys prefilled, 64-byte values,
+20 s per row, same 4-CPU VM running the servers and the load generator:
+
+| Setup | Workload | ops/s | p50 µs | p99 µs | p99.9 µs |
+|---|---|---:|---:|---:|---:|
+| 1 node | 90% GET, uniform | 116,142 | 207 | 1,343 | 3,572 |
+| 1 node | 90% GET, Zipf 1.1 | 116,365 | 205 | 1,360 | 3,408 |
+| 1 node | 50% GET, uniform | 114,536 | 209 | 1,327 | 3,604 |
+| 3 nodes, local processes | 90% GET, uniform | 83,153 | 295 | 1,622 | 3,342 |
+| 3 nodes, local processes | 90% GET, Zipf 1.1 | 87,773 | 274 | 1,524 | 3,211 |
+| 3 nodes, local processes | 50% GET, uniform | 85,684 | 287 | 1,507 | 3,277 |
+| compose: 3 primaries + 3 replicas | 90% GET, uniform | 56,992 | 389 | 2,523 | 4,719 |
+| compose: 3 primaries + 3 replicas | 90% GET, Zipf 1.1 | 55,260 | 401 | 2,687 | 4,981 |
+| compose: 3 primaries + 3 replicas | 50% GET, uniform | 49,968 | 459 | 2,884 | 5,243 |
+
+This is a cost-of-distribution measurement, not a scaling one: every setup
+shares the same 4 CPUs, so adding nodes adds gossip, per-node goroutines and,
+in compose, Docker bridge networking and replication traffic (visible in the
+50% write row) without adding hardware. On separate machines each shard brings
+its own CPUs and the SDK spreads requests across them. Skew barely matters
+because 64 lock shards per node keep hot keys from serialising. Reproduce
+with `docker compose run --rm bench ...` or `go run ./cmd/dcache-bench -seeds
+host:port -json`.
+
 ## Testing
 
 ```bash
@@ -316,6 +387,7 @@ go test ./internal/resp -fuzz FuzzReadCommand
 go test ./internal/resp -fuzz FuzzCommandArrayMatchesReadValue
 ./scripts/compose-smoke.sh                # 6-node docker cluster end to end
 ./bench/run.sh                            # benchmarks vs Redis
+docker compose run --rm bench             # SDK load generator against the compose cluster
 ```
 
 Highlights: go-redis and the real `redis-cli` binary are used as test
