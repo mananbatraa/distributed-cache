@@ -62,7 +62,16 @@
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "ops"
+          "unit": "ops",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
         },
         "overrides": []
       },
@@ -171,7 +180,16 @@
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short"
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
         },
         "overrides": []
       },
@@ -327,7 +345,16 @@
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short"
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
         },
         "overrides": []
       },
@@ -432,7 +459,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "topk(8, sum by (cmd) (rate(dcache_commands_total[$__rate_interval])))",
+          "expr": "topk(8, sum by (cmd) (rate(dcache_commands_total{cmd!~\"dcache[.].*|psync|replconf|ping|hello|client|cluster|config|info|command\"}[$__rate_interval])))",
           "legendFormat": "{{cmd}}",
           "range": true
         }
@@ -467,7 +494,7 @@
       "id": 11,
       "type": "timeseries",
       "title": "p99 latency by command",
-      "description": "Server-side time per command (decode + execute), from the dcache_command_duration_seconds histogram.",
+      "description": "Server-side time per client command (decode + execute), from the dcache_command_duration_seconds histogram. Internal traffic (gossip, replication) is filtered out.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -485,7 +512,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "histogram_quantile(0.99, sum by (le, cmd) (rate(dcache_command_duration_seconds_bucket[$__rate_interval])))",
+          "expr": "histogram_quantile(0.99, sum by (le, cmd) (rate(dcache_command_duration_seconds_bucket{cmd!~\"dcache[.].*|psync|replconf|ping|hello|client|cluster|config|info|command\"}[$__rate_interval])))",
           "legendFormat": "{{cmd}}",
           "range": true
         }
@@ -519,7 +546,7 @@
     {
       "id": 12,
       "type": "timeseries",
-      "title": "p50 / p99 latency (all commands)",
+      "title": "p50 / p99 latency (client commands)",
       "description": "",
       "datasource": {
         "type": "prometheus",
@@ -538,7 +565,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "histogram_quantile(0.50, sum by (le) (rate(dcache_command_duration_seconds_bucket[$__rate_interval])))",
+          "expr": "histogram_quantile(0.50, sum by (le) (rate(dcache_command_duration_seconds_bucket{cmd!~\"dcache[.].*|psync|replconf|ping|hello|client|cluster|config|info|command\"}[$__rate_interval])))",
           "legendFormat": "p50",
           "range": true
         },
@@ -548,7 +575,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "histogram_quantile(0.99, sum by (le) (rate(dcache_command_duration_seconds_bucket[$__rate_interval])))",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(dcache_command_duration_seconds_bucket{cmd!~\"dcache[.].*|psync|replconf|ping|hello|client|cluster|config|info|command\"}[$__rate_interval])))",
           "legendFormat": "p99",
           "range": true
         }
@@ -721,7 +748,7 @@
     {
       "id": 16,
       "type": "timeseries",
-      "title": "Evictions and expirations /s",
+      "title": "Evictions and expirations /s (primaries)",
       "description": "",
       "datasource": {
         "type": "prometheus",
@@ -740,8 +767,8 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum by (node) (rate(dcache_evicted_keys_total[$__rate_interval]))",
-          "legendFormat": "evicted {{node}}",
+          "expr": "sum(rate(dcache_evicted_keys_total[$__rate_interval]) and on(node) dcache_cluster_is_primary == 1)",
+          "legendFormat": "evicted",
           "range": true
         },
         {
@@ -750,8 +777,8 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum by (node) (rate(dcache_expired_keys_total[$__rate_interval]))",
-          "legendFormat": "expired {{node}}",
+          "expr": "sum(rate(dcache_expired_keys_total[$__rate_interval]) and on(node) dcache_cluster_is_primary == 1)",
+          "legendFormat": "expired",
           "range": true
         }
       ],
