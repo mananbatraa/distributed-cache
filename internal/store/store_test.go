@@ -586,3 +586,43 @@ func TestParseEvictionPolicy(t *testing.T) {
 		t.Fatal("expected error")
 	}
 }
+
+func BenchmarkSetParallel(b *testing.B) {
+	s := New(Config{})
+	val := make([]byte, 64)
+	b.RunParallel(func(pb *testing.PB) {
+		i := 0
+		for pb.Next() {
+			_, _ = s.Set(strconv.Itoa(i%100_000), val, SetOptions{})
+			i++
+		}
+	})
+}
+
+func BenchmarkGetParallel(b *testing.B) {
+	s := New(Config{})
+	val := make([]byte, 64)
+	for i := range 100_000 {
+		_, _ = s.Set(strconv.Itoa(i), val, SetOptions{})
+	}
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		i := 0
+		for pb.Next() {
+			s.Get(strconv.Itoa(i % 100_000))
+			i++
+		}
+	})
+}
+
+func BenchmarkSetWithEviction(b *testing.B) {
+	s := New(Config{MaxMemory: 8 << 20})
+	val := make([]byte, 256)
+	b.RunParallel(func(pb *testing.PB) {
+		i := 0
+		for pb.Next() {
+			_, _ = s.Set(strconv.Itoa(i), val, SetOptions{})
+			i++
+		}
+	})
+}
