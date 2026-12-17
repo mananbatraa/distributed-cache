@@ -133,3 +133,6 @@ var (
 	nullBulk  = []byte("$-1\r\n")
 	nullArray = []byte("*-1\r\n")
 )
+
+// Raw writes p unchanged; p must already be valid RESP.
+func (w *Writer) Raw(p []byte) { w.write(p) }

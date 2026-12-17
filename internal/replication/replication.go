@@ -1,21 +1,32 @@
 // Package replication streams a primary's keyspace to its replicas.
 //
-// A replica connects, sends PSYNC and receives a full snapshot followed by
-// a live stream of changes, all encoded as ordinary RESP commands (SET with
-// an absolute PXAT expiry, DEL), so the stream is easy to inspect.
+// The replication stream is a sequence of ordinary RESP commands (SET with
+// an absolute PXAT expiry, DEL, PING), so it is easy to inspect. Every byte
+// of it has an absolute offset under the primary's replication ID, and the
+// most recent bytes are kept in a ring buffer, the backlog.
 //
-// Consistency of the snapshot/stream splice comes from the store's
-// per-shard effect sequence numbers: the primary registers the replica's
-// stream buffer first, then snapshots shard by shard, remembering each
-// shard's sequence number at the moment of its copy. Buffered effects with
-// a sequence number at or below that are already contained in the
-// snapshot and are skipped; everything after is applied in order. Writes
-// never pause while a snapshot is taken.
+// Full sync. A replica that is new, or whose offset is no longer in the
+// backlog, receives a snapshot followed by the live stream. Consistency of
+// the snapshot/stream splice comes from the store's per-shard effect
+// sequence numbers: the primary registers the replica's stream buffer
+// first, then snapshots shard by shard, remembering each shard's sequence
+// number at the moment of its copy. Buffered effects with a sequence number
+// at or below that are already contained in the snapshot and are skipped;
+// everything after is applied in order. Writes never pause while a snapshot
+// is taken. Once the buffer has been drained past the snapshot, the primary
+// sends DCACHE.SYNCED <offset>: from then on the stream is byte for byte the
+// backlog, and the replica counts its offset from there.
 //
-// Replicas acknowledge the number of stream bytes they have applied every
-// second (REPLCONF ACK), which the primary reports as replication lag. A
-// replica that falls more than OutputLimit bytes behind is disconnected
-// and resynchronises, like Redis' client-output-buffer-limit for replicas.
+// Partial resync. A replica that loses its link remembers the replication
+// ID and offset it reached and sends PSYNC <replid> <offset>. If the ID
+// matches and the offset is still in the backlog, the primary answers
+// +CONTINUE and streams the missing bytes, so a short network blip costs
+// only the writes made during it instead of a full keyspace transfer.
+//
+// Replicas acknowledge their offset every second (REPLCONF ACK), which the
+// primary reports as replication lag. A replica that falls more than
+// OutputLimit bytes behind is disconnected and resynchronises, like Redis'
+// client-output-buffer-limit for replicas.
 package replication
 
 import (
@@ -42,6 +53,7 @@ import (
 // Config configures a Manager.
 type Config struct {
 	OutputLimit  int64         // bytes buffered per replica before it is dropped (default 64 MiB)
+	BacklogSize  int           // replication backlog for partial resync (default 1 MiB, negative disables)
 	PingInterval time.Duration // primary -> replica heartbeat and replica ACK period (default 1s)
 	Logger       *slog.Logger
 	// ClusterManaged disables REPLICAOF: in cluster mode roles follow the
@@ -49,18 +61,28 @@ type Config struct {
 	ClusterManaged bool
 }
 
+// DefaultBacklogSize matches Redis' repl-backlog-size default.
+const DefaultBacklogSize = 1 << 20
+
 // Manager plays both sides: it serves PSYNC to replicas and, when told to
 // follow a primary, runs the replica loop.
 type Manager struct {
-	cfg    Config
-	store  *store.Store
-	srv    *server.Server
-	log    *slog.Logger
-	replID string
+	cfg   Config
+	store *store.Store
+	srv   *server.Server
+	log   *slog.Logger
 
 	nReplicas atomic.Int32
-	mu        sync.Mutex
-	streams   map[*stream]struct{}
+	// mu guards the replication ID, the backlog and the stream set. It is
+	// taken inside store shard locks (Publish), so code holding mu must
+	// never call into the store.
+	mu      sync.Mutex
+	replID  string
+	backlog *backlog
+	streams map[*stream]struct{}
+	// active is set once a replica has connected since the last ID change;
+	// until then there is nobody to keep history for. Written under mu.
+	active atomic.Bool
 
 	followMu     sync.Mutex
 	followCancel context.CancelFunc
@@ -72,7 +94,20 @@ type Manager struct {
 	syncing       atomic.Bool
 	appliedOffset atomic.Int64
 	fullSyncs     atomic.Uint64
+	partialSyncs  atomic.Uint64
 	lastIO        atomic.Int64 // unix ms of last byte from primary
+
+	// Replica side: where a reconnect may continue from. Guarded by
+	// followMu while no follow loop runs, and owned by the loop otherwise.
+	cachedID     string
+	cachedOffset int64
+
+	// Primary side counters, as in INFO stats.
+	servedFull    atomic.Uint64
+	servedPartial atomic.Uint64
+
+	stopPing chan struct{}
+	pingDone chan struct{}
 }
 
 // New creates a manager. Call Attach once the store and server exist; the
@@ -81,19 +116,32 @@ func New(cfg Config) *Manager {
 	if cfg.OutputLimit <= 0 {
 		cfg.OutputLimit = 64 << 20
 	}
+	if cfg.BacklogSize == 0 {
+		cfg.BacklogSize = DefaultBacklogSize
+	}
+	if cfg.BacklogSize < 0 {
+		cfg.BacklogSize = 0
+	}
 	if cfg.PingInterval <= 0 {
 		cfg.PingInterval = time.Second
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.New(slog.DiscardHandler)
 	}
-	id := make([]byte, 20)
-	_, _ = rand.Read(id)
-	return &Manager{cfg: cfg, log: cfg.Logger, replID: hex.EncodeToString(id), streams: map[*stream]struct{}{}}
+	return &Manager{
+		cfg: cfg, log: cfg.Logger, replID: newReplID(), backlog: newBacklog(cfg.BacklogSize),
+		streams: map[*stream]struct{}{},
+	}
 }
 
-// Attach wires the manager to the store and server and registers PSYNC,
-// REPLCONF and REPLICAOF.
+func newReplID() string {
+	id := make([]byte, 20)
+	_, _ = rand.Read(id)
+	return hex.EncodeToString(id)
+}
+
+// Attach wires the manager to the store and server, registers PSYNC,
+// REPLCONF and REPLICAOF, and starts the heartbeat to replicas.
 func (m *Manager) Attach(st *store.Store, srv *server.Server) {
 	m.store, m.srv = st, srv
 	srv.Register(&server.Command{Name: "psync", Arity: 3, Handler: m.cmdPsync})
@@ -102,29 +150,121 @@ func (m *Manager) Attach(st *store.Store, srv *server.Server) {
 	srv.Register(&server.Command{Name: "replicaof", Arity: 3, Handler: m.cmdReplicaof})
 	srv.Register(&server.Command{Name: "slaveof", Arity: 3, Handler: m.cmdReplicaof})
 	srv.Register(&server.Command{Name: "role", Arity: 1, Handler: m.cmdRole})
+	m.stopPing, m.pingDone = make(chan struct{}), make(chan struct{})
+	go m.pingLoop()
+}
+
+// ReplID is the current replication ID.
+func (m *Manager) ReplID() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.replID
+}
+
+// Offset is the primary's replication offset (bytes of stream produced
+// under the current replication ID).
+func (m *Manager) Offset() int64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.backlog.end
 }
 
 // Publish is the store's OnEffect hook. It runs under a shard lock, so it
-// only appends to per-replica buffers.
+// only appends to the backlog and to per-replica buffers.
 func (m *Manager) Publish(e store.Effect) {
-	if m.nReplicas.Load() == 0 {
+	if m.isReplica.Load() {
+		return // a replica's effects come from its primary's stream
+	}
+	if !m.active.Load() {
 		return
 	}
+	en := entry{shard: e.Shard, seq: e.Seq, data: encodeEffect(nil, e)}
 	m.mu.Lock()
-	for s := range m.streams {
-		s.push(e)
+	if m.active.Load() {
+		m.appendLocked(en)
 	}
 	m.mu.Unlock()
 }
 
+// appendLocked adds an encoded command to the stream: backlog first, then
+// every replica buffer.
+func (m *Manager) appendLocked(en entry) {
+	m.backlog.write(en.data)
+	en.end = m.backlog.end
+	for s := range m.streams {
+		s.push(en)
+	}
+}
+
+var pingCmd = []byte("*1\r\n$4\r\nPING\r\n")
+
+// pingLoop sends PING through the stream (and so the backlog, like Redis)
+// so replicas can tell a quiet primary from a dead one.
+func (m *Manager) pingLoop() {
+	defer close(m.pingDone)
+	t := time.NewTicker(m.cfg.PingInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-m.stopPing:
+			return
+		case <-t.C:
+			if m.nReplicas.Load() == 0 || m.isReplica.Load() {
+				continue
+			}
+			m.mu.Lock()
+			m.appendLocked(entry{shard: -1, data: pingCmd})
+			m.mu.Unlock()
+		}
+	}
+}
+
+// encodeEffect appends the RESP command that reproduces e.
+func encodeEffect(dst []byte, e store.Effect) []byte {
+	switch e.Kind {
+	case store.EffectSet:
+		if e.ExpireAt != 0 {
+			return appendCommand(dst, []byte("SET"), []byte(e.Key), e.Val, []byte("PXAT"), strconv.AppendInt(nil, e.ExpireAt, 10))
+		}
+		return appendCommand(dst, []byte("SET"), []byte(e.Key), e.Val)
+	case store.EffectDel:
+		return appendCommand(dst, []byte("DEL"), []byte(e.Key))
+	}
+	return dst
+}
+
+func appendCommand(dst []byte, args ...[]byte) []byte {
+	dst = append(dst, '*')
+	dst = strconv.AppendInt(dst, int64(len(args)), 10)
+	dst = append(dst, '\r', '\n')
+	for _, a := range args {
+		dst = append(dst, '$')
+		dst = strconv.AppendInt(dst, int64(len(a)), 10)
+		dst = append(dst, '\r', '\n')
+		dst = append(dst, a...)
+		dst = append(dst, '\r', '\n')
+	}
+	return dst
+}
+
 // ---- primary side ----
+
+// entry is one encoded command of the stream. shard and seq identify store
+// effects so a full sync can skip those already in its snapshot; shard is
+// -1 for anything else (PING, backlog replay).
+type entry struct {
+	shard int
+	seq   uint64
+	data  []byte // shared between replicas, never modified
+	end   int64  // stream offset just after data
+}
 
 type stream struct {
 	m       *Manager
 	nc      net.Conn
 	addr    string
 	mu      sync.Mutex
-	buf     []store.Effect
+	buf     []entry
 	bytes   int64
 	over    bool
 	notify  chan struct{}
@@ -136,12 +276,10 @@ type stream struct {
 	once    sync.Once
 }
 
-func effectSize(e store.Effect) int64 { return int64(len(e.Key) + len(e.Val) + 48) }
-
-func (s *stream) push(e store.Effect) {
+func (s *stream) push(e entry) {
 	s.mu.Lock()
 	if !s.over {
-		s.bytes += effectSize(e)
+		s.bytes += int64(len(e.data))
 		if s.bytes > s.m.cfg.OutputLimit {
 			s.over = true
 			s.buf = nil
@@ -156,7 +294,7 @@ func (s *stream) push(e store.Effect) {
 	}
 }
 
-func (s *stream) take() ([]store.Effect, bool) {
+func (s *stream) take() ([]entry, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	b, over := s.buf, s.over
@@ -182,27 +320,60 @@ func (c countingWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
-func (m *Manager) cmdPsync(c *server.Conn, _ [][]byte) {
+func (m *Manager) cmdPsync(c *server.Conn, args [][]byte) {
 	if m.srv.ReadOnly() {
 		c.W().Error("ERR this node is a replica: chained replication is not supported")
 		return
 	}
-	nc, r, w := c.Hijack()
-	w.SimpleString(fmt.Sprintf("FULLRESYNC %s 0", m.replID))
-	if err := w.Flush(); err != nil {
-		_ = nc.Close()
-		return
+	wantID, wantOff := "?", int64(-1)
+	if len(args) == 3 {
+		wantID = string(args[1])
+		if n, err := strconv.ParseInt(string(args[2]), 10, 64); err == nil {
+			wantOff = n
+		}
 	}
+	nc, r, w := c.Hijack()
 	s := &stream{m: m, nc: nc, addr: nc.RemoteAddr().String(), notify: make(chan struct{}, 1), closed: make(chan struct{})}
 	s.ackTime.Store(time.Now().UnixMilli())
-	// Register before snapshotting so no effect is missed.
+
+	// Decide and register atomically with respect to Publish, so the
+	// stream continues exactly where the backlog copy (or the snapshot
+	// registration point) ends.
 	m.mu.Lock()
+	m.active.Store(true)
+	replID := m.replID
+	missing, partial := []byte(nil), false
+	if wantID == replID {
+		missing, partial = m.backlog.since(wantOff)
+	}
+	regOffset := m.backlog.end
 	m.streams[s] = struct{}{}
+	if partial && len(missing) > 0 {
+		s.push(entry{shard: -1, data: missing, end: regOffset})
+	}
 	m.mu.Unlock()
 	m.nReplicas.Add(1)
-	m.log.Info("replica connected, starting full sync", "replica", s.addr)
+
+	if partial {
+		w.SimpleString("CONTINUE " + replID)
+	} else {
+		w.SimpleString(fmt.Sprintf("FULLRESYNC %s %d", replID, regOffset))
+	}
+	if err := w.Flush(); err != nil {
+		m.dropStream(s)
+		return
+	}
 	go m.readAcks(s, r)
-	go m.feed(s)
+	if partial {
+		m.servedPartial.Add(1)
+		s.synced.Store(true)
+		m.log.Info("replica continuing from backlog", "replica", s.addr, "offset", wantOff, "bytes", len(missing))
+		go m.feed(s, nil)
+		return
+	}
+	m.servedFull.Add(1)
+	m.log.Info("replica connected, starting full sync", "replica", s.addr)
+	go m.fullSync(s, regOffset)
 }
 
 func (m *Manager) dropStream(s *stream) {
@@ -231,48 +402,61 @@ func (m *Manager) readAcks(s *stream, r *resp.Reader) {
 	}
 }
 
-func writeEffect(w *resp.Writer, e store.Effect) {
-	switch e.Kind {
-	case store.EffectSet:
-		if e.ExpireAt != 0 {
-			w.Command([]byte("SET"), []byte(e.Key), e.Val, []byte("PXAT"), []byte(strconv.FormatInt(e.ExpireAt, 10)))
-		} else {
-			w.Command([]byte("SET"), []byte(e.Key), e.Val)
-		}
-	case store.EffectDel:
-		w.Command([]byte("DEL"), []byte(e.Key))
-	}
-}
-
-func (m *Manager) feed(s *stream) {
-	defer m.dropStream(s)
+// fullSync sends a snapshot, splices the buffered live stream onto it and
+// then hands over to feed. regOffset is the stream offset at which s was
+// registered: everything before it is covered by the snapshot.
+func (m *Manager) fullSync(s *stream, regOffset int64) {
 	w := resp.NewWriter(countingWriter{w: s.nc, n: &s.sent})
 	seqs := make([]uint64, m.store.ShardCount())
+	var scratch []byte
 	for i := range seqs {
 		items, seq := m.store.SnapshotShard(i)
 		seqs[i] = seq
 		for _, it := range items {
-			writeEffect(w, store.Effect{Kind: store.EffectSet, Key: it.Key, Val: it.Val, ExpireAt: it.ExpireAt})
+			scratch = encodeEffect(scratch[:0], store.Effect{Kind: store.EffectSet, Key: it.Key, Val: it.Val, ExpireAt: it.ExpireAt})
+			w.Raw(scratch)
 		}
 		if w.Err() != nil {
+			m.dropStream(s)
 			return
 		}
 	}
-	w.Command([]byte("DCACHE.SYNCED"))
+	// Everything pushed after this take() was produced after every shard
+	// was copied, so only this batch needs filtering.
+	batch, over := s.take()
+	if over {
+		m.log.Warn("replica too far behind during full sync, disconnecting", "replica", s.addr)
+		m.dropStream(s)
+		return
+	}
+	pos := regOffset
+	for _, e := range batch {
+		if e.shard < 0 || e.seq > seqs[e.shard] {
+			w.Raw(e.data)
+		}
+		pos = e.end
+	}
+	w.Command([]byte("DCACHE.SYNCED"), strconv.AppendInt(nil, pos, 10))
 	if w.Flush() != nil {
+		m.dropStream(s)
 		return
 	}
 	s.synced.Store(true)
-	m.log.Info("replica full sync sent", "replica", s.addr, "bytes", s.sent.Load())
-	ping := time.NewTicker(m.cfg.PingInterval)
-	defer ping.Stop()
+	m.log.Info("replica full sync sent", "replica", s.addr, "bytes", s.sent.Load(), "offset", pos)
+	m.feed(s, w)
+}
+
+// feed copies the live stream to the replica until it disconnects.
+func (m *Manager) feed(s *stream, w *resp.Writer) {
+	defer m.dropStream(s)
+	if w == nil {
+		w = resp.NewWriter(countingWriter{w: s.nc, n: &s.sent})
+	}
 	for {
 		select {
 		case <-s.closed:
 			return
 		case <-s.notify:
-		case <-ping.C:
-			w.Command([]byte("PING"))
 		}
 		batch, over := s.take()
 		if over {
@@ -280,9 +464,7 @@ func (m *Manager) feed(s *stream) {
 			return
 		}
 		for _, e := range batch {
-			if e.Seq > seqs[e.Shard] {
-				writeEffect(w, e)
-			}
+			w.Raw(e.data)
 		}
 		_ = s.nc.SetWriteDeadline(time.Now().Add(10 * time.Second))
 		if w.Flush() != nil {
@@ -298,8 +480,8 @@ type ReplicaInfo struct {
 	Addr      string
 	Synced    bool
 	SentBytes int64
-	AckBytes  int64
-	LagMillis int64
+	AckOffset int64 // last stream offset the replica acknowledged
+	LagMillis int64 // time since the last acknowledgement
 }
 
 // Replicas lists connected replicas.
@@ -311,7 +493,7 @@ func (m *Manager) Replicas() []ReplicaInfo {
 	for s := range m.streams {
 		out = append(out, ReplicaInfo{
 			Addr: s.addr, Synced: s.synced.Load(), SentBytes: s.sent.Load(),
-			AckBytes: s.acked.Load(), LagMillis: now - s.ackTime.Load(),
+			AckOffset: s.acked.Load(), LagMillis: now - s.ackTime.Load(),
 		})
 	}
 	return out
@@ -343,9 +525,19 @@ func (m *Manager) setRole(replica bool, addr string) {
 		m.followCancel = nil
 	}
 	m.primaryAddr = addr
-	m.isReplica.Store(replica)
+	wasReplica := m.isReplica.Swap(replica)
 	m.linkUp.Store(false)
 	if !replica {
+		if wasReplica {
+			// Our data now diverges from the old primary's history: start
+			// a new history so no replica continues from a stale offset.
+			m.mu.Lock()
+			m.replID = newReplID()
+			m.backlog.reset()
+			m.active.Store(false)
+			m.mu.Unlock()
+			m.cachedID, m.cachedOffset = "", 0
+		}
 		m.srv.SetReadOnly(false)
 		m.store.SetIgnoreMaxMemory(false)
 		m.log.Info("node is a primary")
@@ -379,7 +571,7 @@ func (m *Manager) PrimaryAddr() string {
 	return m.primaryAddr
 }
 
-// Close stops following and disconnects replicas.
+// Close stops following, disconnects replicas and stops the heartbeat.
 func (m *Manager) Close() {
 	m.followMu.Lock()
 	if m.followCancel != nil {
@@ -388,6 +580,14 @@ func (m *Manager) Close() {
 		m.followCancel = nil
 	}
 	m.followMu.Unlock()
+	if m.stopPing != nil {
+		select {
+		case <-m.stopPing:
+		default:
+			close(m.stopPing)
+			<-m.pingDone
+		}
+	}
 	m.mu.Lock()
 	for s := range m.streams {
 		s.close()
@@ -425,6 +625,9 @@ func (c countingReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// syncOnce runs one replication session: handshake, then apply commands
+// until the link fails. On return m.cachedID/cachedOffset say where the
+// next session can continue from ("" when only a full sync will do).
 func (m *Manager) syncOnce(ctx context.Context, addr string) error {
 	var d net.Dialer
 	dctx, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -440,7 +643,11 @@ func (m *Manager) syncOnce(ctx context.Context, addr string) error {
 	var read atomic.Int64
 	r := resp.NewReader(bufio.NewReaderSize(countingReader{r: nc, n: &read}, 64*1024))
 	w := resp.NewWriter(nc)
-	w.Command([]byte("PSYNC"), []byte("?"), []byte("-1"))
+	wantID, wantOff := "?", int64(-1)
+	if m.cachedID != "" {
+		wantID, wantOff = m.cachedID, m.cachedOffset
+	}
+	w.Command([]byte("PSYNC"), []byte(wantID), strconv.AppendInt(nil, wantOff, 10))
 	if err := w.Flush(); err != nil {
 		return err
 	}
@@ -449,17 +656,34 @@ func (m *Manager) syncOnce(ctx context.Context, addr string) error {
 	if err != nil {
 		return err
 	}
-	if v.Type == resp.Error {
-		return fmt.Errorf("primary refused PSYNC: %s", v.Str)
+	replID, partial, err := parsePsyncReply(v)
+	if err != nil {
+		return err
 	}
-	if v.Type != resp.SimpleString || !strings.HasPrefix(string(v.Str), "FULLRESYNC") {
-		return fmt.Errorf("unexpected PSYNC reply %q", v.String())
+	// consumed counts connection bytes the reader has handed out; once in
+	// sync, consumed()-base is the stream offset applied.
+	consumed := func() int64 { return read.Load() - int64(r.Buffered()) }
+	var base int64
+	inSync := false
+	if partial {
+		base = consumed() - wantOff
+		inSync = true
+		m.partialSyncs.Add(1)
+		m.linkUp.Store(true)
+		m.log.Info("partial resync", "primary", addr, "offset", wantOff)
+	} else {
+		m.cachedID = "" // our keyspace is about to be replaced
+		m.syncing.Store(true)
+		m.appliedOffset.Store(0)
+		m.store.Flush()
+		m.fullSyncs.Add(1)
+		m.log.Info("full sync started", "primary", addr)
 	}
-	base := read.Load() // stream offsets count from after the handshake
-	m.syncing.Store(true)
-	m.store.Flush()
-	m.fullSyncs.Add(1)
-	m.log.Info("full sync started", "primary", addr)
+	defer func() {
+		if inSync {
+			m.cachedID, m.cachedOffset = replID, m.appliedOffset.Load()
+		}
+	}()
 
 	// ACK sender.
 	ackCtx, ackCancel := context.WithCancel(ctx)
@@ -472,7 +696,7 @@ func (m *Manager) syncOnce(ctx context.Context, addr string) error {
 			case <-ackCtx.Done():
 				return
 			case <-t.C:
-				w.Command([]byte("REPLCONF"), []byte("ACK"), []byte(strconv.FormatInt(m.appliedOffset.Load(), 10)))
+				w.Command([]byte("REPLCONF"), []byte("ACK"), strconv.AppendInt(nil, m.appliedOffset.Load(), 10))
 				_ = nc.SetWriteDeadline(time.Now().Add(5 * time.Second))
 				if w.Flush() != nil {
 					_ = nc.Close()
@@ -490,18 +714,44 @@ func (m *Manager) syncOnce(ctx context.Context, addr string) error {
 			return err
 		}
 		m.lastIO.Store(time.Now().UnixMilli())
-		if err := m.apply(args); err != nil {
+		syncedAt, err := m.apply(args, inSync)
+		if err != nil {
 			return err
 		}
-		m.appliedOffset.Store(read.Load() - base - int64(r.Buffered()))
+		if syncedAt >= 0 {
+			base = consumed() - syncedAt
+			inSync = true
+		}
+		if inSync {
+			m.appliedOffset.Store(consumed() - base)
+		}
 	}
+}
+
+func parsePsyncReply(v resp.Value) (replID string, partial bool, err error) {
+	if v.Type == resp.Error {
+		return "", false, fmt.Errorf("primary refused PSYNC: %s", v.Str)
+	}
+	if v.Type != resp.SimpleString {
+		return "", false, fmt.Errorf("unexpected PSYNC reply %q", v.String())
+	}
+	f := strings.Fields(string(v.Str))
+	switch {
+	case len(f) == 2 && f[0] == "CONTINUE":
+		return f[1], true, nil
+	case len(f) == 3 && f[0] == "FULLRESYNC":
+		return f[1], false, nil
+	}
+	return "", false, fmt.Errorf("unexpected PSYNC reply %q", v.Str)
 }
 
 var errBadStream = errors.New("malformed replication stream")
 
-func (m *Manager) apply(args [][]byte) error {
+// apply executes one stream command. It returns the offset announced by
+// DCACHE.SYNCED, or -1 for any other command.
+func (m *Manager) apply(args [][]byte, inSync bool) (int64, error) {
 	if len(args) == 0 {
-		return nil
+		return -1, nil
 	}
 	switch strings.ToUpper(string(args[0])) {
 	case "SET":
@@ -509,30 +759,41 @@ func (m *Manager) apply(args [][]byte) error {
 		switch len(args) {
 		case 3:
 		case 5:
+			if !strings.EqualFold(string(args[3]), "PXAT") {
+				return -1, errBadStream
+			}
 			at, err := strconv.ParseInt(string(args[4]), 10, 64)
 			if err != nil {
-				return errBadStream
+				return -1, errBadStream
 			}
 			e.ExpireAt = at
 		default:
-			return errBadStream
+			return -1, errBadStream
 		}
 		e.Key, e.Val = string(args[1]), args[2]
 		m.store.Apply(e)
 	case "DEL":
 		if len(args) != 2 {
-			return errBadStream
+			return -1, errBadStream
 		}
 		m.store.Apply(store.Effect{Kind: store.EffectDel, Key: string(args[1])})
 	case "DCACHE.SYNCED":
+		if inSync || len(args) != 2 {
+			return -1, errBadStream
+		}
+		off, err := strconv.ParseInt(string(args[1]), 10, 64)
+		if err != nil || off < 0 {
+			return -1, errBadStream
+		}
 		m.syncing.Store(false)
 		m.linkUp.Store(true)
-		m.log.Info("full sync complete", "keys", m.store.Len())
+		m.log.Info("full sync complete", "keys", m.store.Len(), "offset", off)
+		return off, nil
 	case "PING":
 	default:
-		return fmt.Errorf("%w: unexpected command %q", errBadStream, args[0])
+		return -1, fmt.Errorf("%w: unexpected command %q", errBadStream, args[0])
 	}
-	return nil
+	return -1, nil
 }
 
 // ---- commands and INFO ----
@@ -579,14 +840,14 @@ func (m *Manager) cmdRole(c *server.Conn, _ [][]byte) {
 	reps := m.Replicas()
 	w.ArrayHeader(3)
 	w.BulkString("master")
-	w.Int(0)
+	w.Int(m.Offset())
 	w.ArrayHeader(len(reps))
 	for _, r := range reps {
 		h, p, _ := net.SplitHostPort(r.Addr)
 		w.ArrayHeader(3)
 		w.BulkString(h)
 		w.BulkString(p)
-		w.BulkString(strconv.FormatInt(r.AckBytes, 10))
+		w.BulkString(strconv.FormatInt(r.AckOffset, 10))
 	}
 }
 
@@ -608,13 +869,17 @@ func (m *Manager) Info() []string {
 			"master_port:" + p,
 			"master_link_status:" + status,
 			"master_last_io_seconds_ago:" + strconv.FormatInt(lastIO, 10),
-			"master_sync_in_progress:" + map[bool]string{true: "1", false: "0"}[m.syncing.Load()],
+			"master_sync_in_progress:" + boolDigit(m.syncing.Load()),
 			"slave_repl_offset:" + strconv.FormatInt(m.appliedOffset.Load(), 10),
 			"dcache_full_syncs:" + strconv.FormatUint(m.fullSyncs.Load(), 10),
+			"dcache_partial_syncs:" + strconv.FormatUint(m.partialSyncs.Load(), 10),
 		}
 	}
 	reps := m.Replicas()
-	lines := []string{"connected_slaves:" + strconv.Itoa(len(reps)), "master_replid:" + m.replID}
+	m.mu.Lock()
+	replID, off, start, hist := m.replID, m.backlog.end, m.backlog.start(), m.backlog.n
+	m.mu.Unlock()
+	lines := []string{"connected_slaves:" + strconv.Itoa(len(reps))}
 	for i, r := range reps {
 		h, p, _ := net.SplitHostPort(r.Addr)
 		state := "wait_bgsave"
@@ -622,27 +887,56 @@ func (m *Manager) Info() []string {
 			state = "online"
 		}
 		lines = append(lines, fmt.Sprintf("slave%d:ip=%s,port=%s,state=%s,offset=%d,lag=%d,sent=%d",
-			i, h, p, state, r.AckBytes, r.LagMillis/1000, r.SentBytes))
+			i, h, p, state, r.AckOffset, r.LagMillis/1000, r.SentBytes))
 	}
-	return lines
+	return append(lines,
+		"master_replid:"+replID,
+		"master_repl_offset:"+strconv.FormatInt(off, 10),
+		"repl_backlog_size:"+strconv.Itoa(m.cfg.BacklogSize),
+		"repl_backlog_first_byte_offset:"+strconv.FormatInt(start, 10),
+		"repl_backlog_histlen:"+strconv.Itoa(hist),
+		"sync_full:"+strconv.FormatUint(m.servedFull.Load(), 10),
+		"sync_partial_ok:"+strconv.FormatUint(m.servedPartial.Load(), 10),
+	)
+}
+
+func boolDigit(b bool) string {
+	if b {
+		return "1"
+	}
+	return "0"
 }
 
 // Stats for metrics.
 type Stats struct {
-	Replicas   int
-	LinkUp     bool
-	Following  bool
-	Applied    int64
-	FullSyncs  uint64
-	MaxLagByte int64
+	Replicas      int
+	LinkUp        bool
+	Following     bool
+	Applied       int64
+	Offset        int64 // primary: stream offset produced
+	FullSyncs     uint64
+	PartialSyncs  uint64
+	ServedFull    uint64
+	ServedPartial uint64
+	MaxLagByte    int64
 }
 
 // Stats returns replication gauges.
 func (m *Manager) Stats() Stats {
-	st := Stats{LinkUp: m.linkUp.Load(), Following: m.isReplica.Load(), Applied: m.appliedOffset.Load(), FullSyncs: m.fullSyncs.Load()}
+	st := Stats{
+		LinkUp: m.linkUp.Load(), Following: m.isReplica.Load(), Applied: m.appliedOffset.Load(),
+		FullSyncs: m.fullSyncs.Load(), PartialSyncs: m.partialSyncs.Load(),
+		ServedFull: m.servedFull.Load(), ServedPartial: m.servedPartial.Load(),
+	}
+	if !st.Following {
+		st.Offset = m.Offset()
+	}
 	for _, r := range m.Replicas() {
 		st.Replicas++
-		if lag := r.SentBytes - r.AckBytes; lag > st.MaxLagByte {
+		if !r.Synced {
+			continue
+		}
+		if lag := st.Offset - r.AckOffset; lag > st.MaxLagByte {
 			st.MaxLagByte = lag
 		}
 	}
