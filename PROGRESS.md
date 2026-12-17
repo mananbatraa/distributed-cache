@@ -28,13 +28,34 @@ compose smoke test passing locally (routing, replication, redis-benchmark --clus
 
 Verified by hand: redis-cli -c, redis-benchmark --cluster, go-redis ClusterClient all work against the cluster.
 
+## Run 2 (Dec 17, 5:50 PM IST): partial resync and request-path allocations
+
+Done:
+- Replication backlog (ring buffer, `--repl-backlog-size`, default 1 MiB) and partial resync:
+  `PSYNC <replid> <offset>` -> `+CONTINUE` when the offset is still in the ring. Every stream byte now
+  has a global offset; full sync ends with `DCACHE.SYNCED <offset>` after the snapshot/stream splice, PINGs go
+  through the backlog, ACKs and lag are in stream offsets, promotion rotates the replication ID.
+- INFO replication: master_repl_offset, repl_backlog_*, sync_full / sync_partial_ok, dcache_partial_syncs;
+  ROLE reports the master offset; new metrics (offset, partial/served sync counters).
+- New `internal/replication` tests: backlog vs naive history (random sizes), full sync under concurrent
+  writers with offsets matching byte for byte, partial resync through a TCP proxy that cuts the link,
+  backlog overrun -> full sync, promotion starts a new history, raw PSYNC CONTINUE/FULLRESYNC, output-limit
+  disconnect of a slow replica, chained PSYNC refused, malformed stream, encode round trip.
+- `internal/metrics` tests (scrape + promlint), config test for the backlog flag.
+- RESP decoder: no per-line allocation, command arrays decoded directly (ReadCommand 9 -> 4 allocs,
+  459 -> 167 ns); `BenchmarkPipelinedSetGet` 136 -> 64 allocs per 16 commands, ~27% less time per command.
+  Differential fuzz test (fast decoder vs ReadValue), added to CI.
+- bench/results.md re-run (machine was noisier: Redis numbers dropped too); README updated.
+
+Test status: 98 top-level Go tests + 2 fuzz targets passing with -race, golangci-lint v2.16 clean.
+
 ## Next steps
 
-1. Tail latency: dcache p99 is 3-5x Redis under pipelining (bench/results.md). Profile allocations on the
-   request path (string(key) conversions, per-command arg slices, histogram observe) and GC; consider
-   reusing arg buffers per connection and GOGC tuning.
-2. Partial resync: keep a replication backlog so a briefly disconnected replica does not full-sync.
-3. Unit tests for replication package edge cases (output-buffer overflow, malformed stream) and metrics.
-4. Grafana dashboard for the compose monitoring profile; README screenshot.
-5. Benchmark with the Go SDK / a Go load tool (multi-node scaling: 1 vs 3 vs 6 nodes) and add a table.
-6. Optional: hash type (HSET/HGET) since redis-benchmark's default suite uses it; WAIT for sync replication.
+1. Tail latency: p99 under pipelining is still 2.5-4x Redis. CPU profile shows time.Now (latency histogram
+   + store clock) at ~13% of the in-process benchmark: consider a cached millisecond clock for the store and
+   sampling the per-command histogram. Then GOGC / GOMEMLIMIT tuning.
+2. replid2: let replicas of a failed primary partial-resync from the promoted replica (needs the replica to
+   keep its own backlog of the stream it applied).
+3. Grafana dashboard for the compose monitoring profile; README screenshot.
+4. Benchmark with the Go SDK / a Go load tool (multi-node scaling: 1 vs 3 vs 6 nodes) and add a table.
+5. Optional: hash type (HSET/HGET) since redis-benchmark's default suite uses it; WAIT for sync replication.

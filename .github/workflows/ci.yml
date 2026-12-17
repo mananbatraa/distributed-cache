@@ -36,7 +36,8 @@ jobs:
         run: go test -race -count=1 -timeout 15m ./...
       - name: Fuzz (short)
         run: |
-          go test ./internal/resp -run '^$' -fuzz FuzzReadCommand -fuzztime 30s
+          go test ./internal/resp -run '^$' -fuzz '^FuzzReadCommand$' -fuzztime 30s
+          go test ./internal/resp -run '^$' -fuzz '^FuzzCommandArrayMatchesReadValue$' -fuzztime 20s
           go test ./internal/glob -run '^$' -fuzz FuzzMatch -fuzztime 20s
       - name: Go benchmarks (smoke)
         run: go test ./internal/... -run '^$' -bench . -benchtime 200x

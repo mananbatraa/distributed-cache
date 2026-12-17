@@ -141,7 +141,7 @@ flowchart TB
 | `internal/ring` | consistent-hash ring with virtual nodes over Redis hash slots, hash tags |
 | `internal/server` | TCP server, pipelining, command table, routing (MOVED/CROSSSLOT), INFO |
 | `internal/cluster` | gossip membership, failure detection, failover, rebalancing, `CLUSTER *` |
-| `internal/replication` | PSYNC full sync + change stream, ACK lag, `REPLICAOF`, `ROLE` |
+| `internal/replication` | PSYNC full sync + change stream, backlog + partial resync, ACK lag, `REPLICAOF`, `ROLE` |
 | `internal/metrics` | Prometheus counters, latency histograms, scrape-time gauges |
 | `internal/node` | wires a process together (used by the binary and integration tests) |
 | `pkg/client` | Go SDK with client-side ring routing |
@@ -171,6 +171,20 @@ with that shard's effect sequence number. Effects already contained in a
 shard's copy (sequence at or below the copy's) are skipped, newer ones are
 sent after the snapshot. Writes to other shards never wait, and the replica
 ends up exactly equal to the primary (tested under concurrent writers).
+After the splice the primary sends `DCACHE.SYNCED <offset>`, and from then on
+the stream is byte for byte the primary's replication stream.
+
+**Partial resync from a backlog.** Every byte of the stream has an offset
+under the primary's replication ID (`master_repl_offset`), and the latest
+1 MiB (`--repl-backlog-size`) is kept in a ring buffer. A replica remembers
+the ID and offset it reached; after a link drop it sends
+`PSYNC <replid> <offset>`, and if that offset is still in the ring the
+primary replies `+CONTINUE` and sends only the missing bytes. Heartbeat PINGs
+travel through the backlog, so offsets on both sides advance identically and
+lag is reported in bytes of stream (`master_repl_offset - ack`). A promoted
+replica starts a new replication ID, so nobody can continue a history its
+data no longer matches; they full-sync instead. As in Redis, a backlog
+overrun or an unknown ID falls back to a full sync.
 
 **Approximated LRU.** Each of 64 lock shards keeps an exact LRU list; when
 memory is over the limit, the evictor samples the LRU tails of 5 random
@@ -212,7 +226,9 @@ deleted only if it was not modified in the meantime.
 - During rebalancing a key deleted on its new owner can be resurrected by an
   in-flight migration of the old value, and multi-key `MSETNX` is not atomic
   across lock shards.
-- A replica reconnect always does a full resync (no partial-resync backlog yet).
+- Partial resync only works against the same primary: after a failover
+  the other replicas full-sync from the new primary (Redis keeps a second
+  replication ID, `replid2`, to avoid that; dcache does not yet).
 
 ## Configuration
 
@@ -231,6 +247,7 @@ lists them all.
 | `--shard` / `DCACHE_SHARD` | node ID | shard this node serves |
 | `--role` / `DCACHE_ROLE` | `primary` | `replica` to join a shard as a replica |
 | `--replicaof` / `DCACHE_REPLICAOF` | | standalone replication from `host:port` |
+| `--repl-backlog-size` / `DCACHE_REPL_BACKLOG_SIZE` | `1mb` | stream history kept for partial resync, `0` disables (max `1gb`) |
 | `--vnodes` / `DCACHE_VNODES` | `160` | virtual nodes per shard |
 | `--gossip-interval`, `--fail-timeout` | `500ms`, `3s` | membership timing |
 | `--metrics-addr` / `DCACHE_METRICS_ADDR` | `:9121` | Prometheus `/metrics` and `/healthz` |
@@ -247,7 +264,9 @@ lists them all.
 `dcache_cluster_alive_members`, `dcache_cluster_shards`,
 `dcache_cluster_is_primary`, `dcache_cluster_keys_migrated_total`,
 `dcache_cluster_failovers_total`, `dcache_replication_connected_replicas`,
-`dcache_replication_max_lag_bytes`, `dcache_replication_link_up`, plus Go
+`dcache_replication_max_lag_bytes`, `dcache_replication_link_up`,
+`dcache_replication_offset_bytes`, `dcache_replication_full_syncs_total`,
+`dcache_replication_partial_syncs_total` (and `served_*` on primaries), plus Go
 runtime and process metrics. `INFO` reports the same figures in Redis format.
 
 ## Benchmarks
@@ -261,23 +280,31 @@ Latest run ([bench/results.md](bench/results.md)), 200k requests per test,
 
 | Target | Test | Requests/s | p50 ms | p99 ms |
 |---|---|---:|---:|---:|
-| Redis 7.0, pipeline 1 | SET | 147,493 | 0.167 | 0.367 |
-| dcache, pipeline 1 | SET | 131,666 | 0.207 | 0.575 |
-| Redis 7.0, pipeline 1 | GET | 159,363 | 0.159 | 0.271 |
-| dcache, pipeline 1 | GET | 118,835 | 0.239 | 1.263 |
-| Redis 7.0, pipeline 16 | SET | 709,220 | 1.047 | 1.615 |
-| dcache, pipeline 16 | SET | 975,610 | 0.631 | 4.727 |
-| Redis 7.0, pipeline 16 | GET | 809,717 | 0.863 | 1.943 |
-| dcache, pipeline 16 | GET | 1,041,667 | 0.519 | 5.207 |
-| Redis Cluster x3, pipeline 16 | GET | 800,000 | 0.327 | 0.983 |
-| dcache cluster x3, pipeline 16 | GET | 796,813 | 0.415 | 5.791 |
+| Redis 7.0, pipeline 1 | SET | 113,960 | 0.239 | 0.543 |
+| dcache, pipeline 1 | SET | 117,509 | 0.231 | 0.663 |
+| Redis 7.0, pipeline 1 | GET | 118,554 | 0.231 | 0.551 |
+| dcache, pipeline 1 | GET | 122,624 | 0.223 | 0.543 |
+| Redis 7.0, pipeline 16 | SET | 564,972 | 1.319 | 2.367 |
+| dcache, pipeline 16 | SET | 754,717 | 0.751 | 5.895 |
+| Redis 7.0, pipeline 16 | GET | 657,895 | 1.151 | 1.495 |
+| dcache, pipeline 16 | GET | 980,392 | 0.655 | 3.631 |
+| Redis Cluster x3, pipeline 16 | GET | 800,000 | 0.383 | 1.215 |
+| dcache cluster x3, pipeline 16 | GET | 796,813 | 0.399 | 4.703 |
 
 What the numbers say: without pipelining both are bound by per-request
-syscalls and land in the same range, Redis ahead. With pipelining dcache's
+syscalls and land in the same range. With pipelining dcache's
 throughput passes single-threaded Redis because its 64 lock shards let all
 cores execute commands, but its p99 is several times higher (Go scheduler and
 GC pauses versus Redis' single event loop). The full table, including INCR
 and MSET, is in [bench/results.md](bench/results.md).
+
+Request-path work so far: the RESP decoder reads command arrays straight
+into the argument slice and returns lines as slices of the read buffer, which
+took `ReadCommand` from 9 to 4 allocations per `SET` (459 to 167 ns) and the
+in-process pipelined benchmark (`BenchmarkPipelinedSetGet`, 16 commands per
+round trip over loopback) from 136 to 64 allocations and about 940 to 690 ns
+per command. The remaining allocations are the argument bytes themselves,
+which `SET` keeps as the stored value.
 
 Go micro-benchmarks: `go test ./internal/... -run '^$' -bench .`
 
@@ -286,6 +313,7 @@ Go micro-benchmarks: `go test ./internal/... -run '^$' -bench .`
 ```bash
 go test -race ./...                       # unit + integration (real TCP clusters in-process)
 go test ./internal/resp -fuzz FuzzReadCommand
+go test ./internal/resp -fuzz FuzzCommandArrayMatchesReadValue
 ./scripts/compose-smoke.sh                # 6-node docker cluster end to end
 ./bench/run.sh                            # benchmarks vs Redis
 ```
