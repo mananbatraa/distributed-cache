@@ -93,7 +93,8 @@ type Store struct {
 	misses    atomic.Uint64
 	evicted   atomic.Uint64
 	expired   atomic.Uint64
-	evictLock sync.Mutex // serialises evictors so they don't over-evict together
+	noEvict   atomic.Bool // replicas ignore maxmemory and mirror their primary
+	evictLock sync.Mutex  // serialises evictors so they don't over-evict together
 }
 
 type entry struct {
@@ -748,8 +749,18 @@ func sameBytes(a, b []byte) bool {
 
 // ---- eviction ----
 
+// SetIgnoreMaxMemory turns eviction off (true) or back on. Replicas
+// ignore maxmemory like Redis' replica-ignore-maxmemory: their primary
+// decides what is evicted and streams the deletions, so both stay equal.
+func (s *Store) SetIgnoreMaxMemory(ignore bool) {
+	s.noEvict.Store(ignore)
+	if !ignore {
+		s.maybeEvict()
+	}
+}
+
 func (s *Store) maybeEvict() {
-	if s.maxMemory <= 0 || s.policy != AllKeysLRU || s.used.Load() <= s.maxMemory {
+	if s.maxMemory <= 0 || s.policy != AllKeysLRU || s.noEvict.Load() || s.used.Load() <= s.maxMemory {
 		return
 	}
 	s.evictLock.Lock()
