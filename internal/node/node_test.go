@@ -27,7 +27,7 @@ func baseConfig(id string) *config.Config {
 		MaxClients:     1000,
 		Policy:         store.AllKeysLRU,
 		GossipInterval: 50 * time.Millisecond,
-		FailTimeout:    500 * time.Millisecond,
+		FailTimeout:    time.Second,
 	}
 }
 

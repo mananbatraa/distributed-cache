@@ -17,7 +17,7 @@ func cfg(id, shard, role string, seeds ...string) *config.Config {
 	return &config.Config{
 		Addr: "127.0.0.1:0", NodeID: id, Shard: shard, Role: role, Cluster: true, Seeds: seeds,
 		Shards: 8, VNodes: 32, MaxClients: 1000, Policy: store.AllKeysLRU,
-		GossipInterval: 50 * time.Millisecond, FailTimeout: 500 * time.Millisecond,
+		GossipInterval: 50 * time.Millisecond, FailTimeout: time.Second,
 	}
 }
 

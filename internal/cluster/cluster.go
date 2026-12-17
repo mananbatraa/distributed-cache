@@ -231,7 +231,9 @@ func (c *Cluster) gossipWith(ctx context.Context, addr string) error {
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, c.cfg.GossipInterval*2)
+	// Generous timeout: a slow exchange only delays this round, while a
+	// tight one would turn CPU hiccups into false failure suspicions.
+	ctx, cancel := context.WithTimeout(ctx, max(c.cfg.GossipInterval*2, time.Second))
 	defer cancel()
 	v, err := c.peers.Do(ctx, addr, []byte("DCACHE.GOSSIP"), payload)
 	if err != nil {
