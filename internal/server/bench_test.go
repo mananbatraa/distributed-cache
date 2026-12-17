@@ -3,10 +3,14 @@ package server
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"net"
 	"testing"
+
+	"github.com/mananbatraa/distributed-cache/internal/clock"
+	"github.com/mananbatraa/distributed-cache/internal/store"
 )
 
 // BenchmarkPipelinedSetGet measures the whole request path (decode,
@@ -14,7 +18,12 @@ import (
 // commands per round trip, like redis-benchmark -P 16.
 func BenchmarkPipelinedSetGet(b *testing.B) {
 	t := &testing.T{}
-	ts := startServer(t, Config{})
+	// Same clock as a production node: a cached millisecond clock.
+	clk := clock.NewCoarse(clock.DefaultResolution)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go clk.Run(ctx)
+	ts := startServer(t, Config{Store: store.New(store.Config{Now: clk.NowMilli})})
 	nc, err := net.Dial("tcp", ts.addr)
 	if err != nil {
 		b.Fatal(err)

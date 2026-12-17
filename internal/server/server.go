@@ -233,6 +233,7 @@ type Conn struct {
 	hijacked bool
 	readonly bool // READONLY was sent: reads may be served by a replica
 	lastCmd  string
+	keyBuf   [4][]byte // reused backing array for a command's keys
 }
 
 func newConn(s *Server, nc net.Conn) *Conn {
@@ -271,6 +272,8 @@ func (c *Conn) serve() {
 			c.close()
 		}
 	}()
+	var last time.Time
+	fresh := true
 	for {
 		args, err := c.r.ReadCommand()
 		if err != nil {
@@ -283,7 +286,19 @@ func (c *Conn) serve() {
 		if len(args) == 0 {
 			continue
 		}
-		c.srv.dispatch(c, args)
+		// One clock read per command: a command's latency runs from the end
+		// of the previous command in the same pipelined batch (or from when
+		// the batch arrived), so it covers decoding plus execution.
+		if fresh {
+			last = time.Now()
+		}
+		cmd := c.srv.dispatch(c, args)
+		end := time.Now()
+		if cmd != nil {
+			c.srv.obs.Command(cmd.Name, end.Sub(last))
+		}
+		last = end
+		fresh = false
 		if c.hijacked {
 			return
 		}
@@ -296,6 +311,7 @@ func (c *Conn) serve() {
 			if c.w.Flush() != nil {
 				return
 			}
+			fresh = true
 		}
 	}
 }
@@ -331,7 +347,8 @@ func (s *Server) lookup(name []byte) *Command {
 	return s.commands[string(buf[:len(name)])]
 }
 
-func (cmd *Command) keys(args [][]byte) [][]byte {
+// keys appends the command's key arguments to buf.
+func (cmd *Command) keys(args [][]byte, buf [][]byte) [][]byte {
 	if cmd.FirstKey == 0 || len(args) <= cmd.FirstKey {
 		return nil
 	}
@@ -343,40 +360,42 @@ func (cmd *Command) keys(args [][]byte) [][]byte {
 		last = len(args) - 1
 	}
 	step := max(cmd.Step, 1)
-	var keys [][]byte
 	for i := cmd.FirstKey; i <= last; i += step {
-		keys = append(keys, args[i])
+		buf = append(buf, args[i])
 	}
-	return keys
+	return buf
 }
 
-func (s *Server) dispatch(c *Conn, args [][]byte) {
+// dispatch runs one command and returns it, or nil if it was rejected
+// before its handler ran (unknown, wrong arity, redirected...).
+func (s *Server) dispatch(c *Conn, args [][]byte) *Command {
 	s.totalCmds.Add(1)
 	cmd := s.lookup(args[0])
 	if cmd == nil {
 		c.w.Error(unknownCommand(args))
-		return
+		return nil
 	}
 	c.lastCmd = cmd.Name
 	if (cmd.Arity > 0 && len(args) != cmd.Arity) || (cmd.Arity < 0 && len(args) < -cmd.Arity) {
 		c.w.Error(fmt.Sprintf("ERR wrong number of arguments for '%s' command", cmd.Name))
-		return
+		return nil
+	}
+	var keys [][]byte
+	if cmd.FirstKey != 0 && (s.router != nil || cmd.Write) {
+		keys = cmd.keys(args, c.keyBuf[:0])
 	}
 	// In cluster mode keyed writes are redirected to the primary instead.
-	if cmd.Write && s.readOnly.Load() && (s.router == nil || len(cmd.keys(args)) == 0) {
+	if cmd.Write && s.readOnly.Load() && (s.router == nil || len(keys) == 0) {
 		c.w.Error("READONLY You can't write against a read only replica.")
-		return
+		return nil
 	}
-	if r := s.router; r != nil {
-		if keys := cmd.keys(args); len(keys) > 0 {
-			if !s.route(c, r, keys, cmd.Write, c.readonly && !cmd.Write) {
-				return
-			}
+	if r := s.router; r != nil && len(keys) > 0 {
+		if !s.route(c, r, keys, cmd.Write, c.readonly && !cmd.Write) {
+			return nil
 		}
 	}
-	start := time.Now()
 	cmd.Handler(c, args)
-	s.obs.Command(cmd.Name, time.Since(start))
+	return cmd
 }
 
 // route checks that every key is served here. It writes MOVED or CROSSSLOT
