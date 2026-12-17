@@ -112,7 +112,7 @@ func (r *Reader) ReadCommand() ([][]byte, error) {
 // gets its own allocation because handlers may keep it (a SET value is
 // stored as is).
 func (r *Reader) readCommandArray() ([][]byte, error) {
-	line, err := r.readLine(MaxInlineLen)
+	line, err := r.readLine()
 	if err != nil {
 		return nil, err
 	}
@@ -125,7 +125,7 @@ func (r *Reader) readCommandArray() ([][]byte, error) {
 	}
 	args := make([][]byte, n)
 	for i := range args {
-		line, err := r.readLine(MaxInlineLen)
+		line, err := r.readLine()
 		if err != nil {
 			return nil, err
 		}
@@ -185,7 +185,7 @@ func (r *Reader) readBulkBody(n int) ([]byte, error) {
 }
 
 func (r *Reader) readInline() ([][]byte, error) {
-	line, err := r.readLine(MaxInlineLen)
+	line, err := r.readLine()
 	if err != nil {
 		return nil, err
 	}
@@ -252,10 +252,11 @@ func splitInline(line []byte) ([][]byte, error) {
 	return args, nil
 }
 
-// readLine reads up to CRLF (a bare LF is tolerated, like Redis inline
+// readLine reads up to CRLF, at most MaxInlineLen bytes (a bare LF is tolerated, like Redis inline
 // parsing) and returns the line without the terminator. The result may
 // point into the read buffer: it is only valid until the next read.
-func (r *Reader) readLine(limit int) ([]byte, error) {
+func (r *Reader) readLine() ([]byte, error) {
+	const limit = MaxInlineLen
 	line, err := r.r.ReadSlice('\n')
 	if err == nil {
 		if len(line) > limit {
@@ -315,7 +316,7 @@ func (r *Reader) readValue(depth int) (Value, error) {
 	if depth > maxDepth {
 		return Value{}, protoErr("nesting too deep")
 	}
-	line, err := r.readLine(MaxInlineLen)
+	line, err := r.readLine()
 	if err != nil {
 		return Value{}, err
 	}
