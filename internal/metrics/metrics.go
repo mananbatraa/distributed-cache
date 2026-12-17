@@ -165,8 +165,13 @@ func (c *collector) Collect(ch chan<- prometheus.Metric) {
 		}
 		if st.Following {
 			gauge("dcache_replication_link_up", "1 if this replica is in sync with its primary.", up)
-			gauge("dcache_replication_applied_bytes", "Replication stream bytes applied by this replica.", float64(st.Applied))
+			gauge("dcache_replication_applied_bytes", "Replication stream offset applied by this replica.", float64(st.Applied))
+		} else {
+			gauge("dcache_replication_offset_bytes", "Replication stream bytes produced by this primary (master_repl_offset).", float64(st.Offset))
 		}
 		counter("dcache_replication_full_syncs_total", "Full resynchronisations performed as a replica.", float64(st.FullSyncs))
+		counter("dcache_replication_partial_syncs_total", "Reconnects that continued from the primary's backlog, as a replica.", float64(st.PartialSyncs))
+		counter("dcache_replication_served_full_syncs_total", "Full syncs this primary served to replicas.", float64(st.ServedFull))
+		counter("dcache_replication_served_partial_syncs_total", "Partial resyncs this primary served from its backlog.", float64(st.ServedPartial))
 	}
 }
