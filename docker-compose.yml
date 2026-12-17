@@ -68,6 +68,15 @@ services:
     depends_on: [prometheus]
     profiles: ["monitoring"]
 
+  # Go load generator (SDK routing, Zipf keys); flags go after the service:
+  #   docker compose run --rm bench -duration 30s -clients 64 -read 0.9 -zipf 1.1
+  bench:
+    image: dcache:local
+    build: .
+    entrypoint: ["/usr/local/bin/dcache-bench", "-seeds", "node1:6379,node2:6379,node3:6379"]
+    healthcheck: { disable: true }
+    profiles: ["tools"]
+
   # Tool container with redis-cli and redis-benchmark (not a cache node).
   cli:
     image: redis:7.4-alpine
