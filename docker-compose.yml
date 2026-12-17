@@ -1,0 +1,61 @@
+# A 6-node dcache cluster: three shards, each with a primary and a replica,
+# plus Prometheus. Try it:
+#   docker compose up -d --build
+#   docker compose run --rm cli redis-cli -c -h node1 set user:1 alice
+#   docker compose run --rm cli redis-cli -c -h node2 get user:1
+#   docker compose run --rm cli redis-cli -h node1 cluster nodes
+# Prometheus: http://localhost:9090  (node metrics are scraped from :9121)
+
+x-node: &node
+  image: dcache:local
+  build: .
+  restart: unless-stopped
+  environment: &env
+    DCACHE_CLUSTER: "true"
+    DCACHE_SEEDS: node1:6379,node2:6379,node3:6379
+    DCACHE_MAXMEMORY: 256mb
+    DCACHE_MAXMEMORY_POLICY: allkeys-lru
+    DCACHE_LOG_FORMAT: json
+
+services:
+  node1:
+    <<: *node
+    hostname: node1
+    environment: { <<: *env, DCACHE_NODE_ID: node1, DCACHE_SHARD: shard-a, DCACHE_ADVERTISE_ADDR: "node1:6379" }
+    ports: ["7001:6379"]
+  node2:
+    <<: *node
+    hostname: node2
+    environment: { <<: *env, DCACHE_NODE_ID: node2, DCACHE_SHARD: shard-b, DCACHE_ADVERTISE_ADDR: "node2:6379" }
+    ports: ["7002:6379"]
+  node3:
+    <<: *node
+    hostname: node3
+    environment: { <<: *env, DCACHE_NODE_ID: node3, DCACHE_SHARD: shard-c, DCACHE_ADVERTISE_ADDR: "node3:6379" }
+    ports: ["7003:6379"]
+  replica1:
+    <<: *node
+    hostname: replica1
+    environment: { <<: *env, DCACHE_NODE_ID: replica1, DCACHE_SHARD: shard-a, DCACHE_ROLE: replica, DCACHE_ADVERTISE_ADDR: "replica1:6379" }
+  replica2:
+    <<: *node
+    hostname: replica2
+    environment: { <<: *env, DCACHE_NODE_ID: replica2, DCACHE_SHARD: shard-b, DCACHE_ROLE: replica, DCACHE_ADVERTISE_ADDR: "replica2:6379" }
+  replica3:
+    <<: *node
+    hostname: replica3
+    environment: { <<: *env, DCACHE_NODE_ID: replica3, DCACHE_SHARD: shard-c, DCACHE_ROLE: replica, DCACHE_ADVERTISE_ADDR: "replica3:6379" }
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    command: ["--config.file=/etc/prometheus/prometheus.yml"]
+    volumes: ["./deploy/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro"]
+    ports: ["9090:9090"]
+    profiles: ["monitoring"]
+
+  # Tool container with redis-cli and redis-benchmark (not a cache node).
+  cli:
+    image: redis:7.4-alpine
+    entrypoint: []
+    command: ["sleep", "infinity"]
+    profiles: ["tools"]

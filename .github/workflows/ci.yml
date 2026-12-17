@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Vet
+        run: go vet ./...
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@v8
+        with:
+          version: v2.16.0
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install redis-cli and redis-server (compatibility tests, benchmarks)
+        run: sudo apt-get update && sudo apt-get install -y redis-server redis-tools
+      - name: Test (race detector)
+        run: go test -race -count=1 -timeout 15m ./...
+      - name: Fuzz (short)
+        run: |
+          go test ./internal/resp -run '^$' -fuzz FuzzReadCommand -fuzztime 30s
+          go test ./internal/glob -run '^$' -fuzz FuzzMatch -fuzztime 20s
+      - name: Go benchmarks (smoke)
+        run: go test ./internal/... -run '^$' -bench . -benchtime 200x
+
+  compose:
+    runs-on: ubuntu-latest
+    needs: [lint, test]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate Prometheus config
+        run: |
+          docker run --rm -v "$PWD/deploy/prometheus:/etc/prometheus:ro" --entrypoint promtool \
+            prom/prometheus:v3.5.0 check config /etc/prometheus/prometheus.yml
+      - name: Build image
+        run: docker compose build node1
+      - name: Smoke test (routing, replication, redis-benchmark --cluster, failover)
+        run: ./scripts/compose-smoke.sh
+      - name: Logs on failure
+        if: failure()
+        run: docker compose logs
+      - name: Tear down
+        if: always()
+        run: docker compose --profile tools --profile monitoring down -v

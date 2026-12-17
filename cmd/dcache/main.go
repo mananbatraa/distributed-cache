@@ -9,7 +9,9 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
+	"net"
 	"os"
 	"os/signal"
 	"strings"
@@ -31,6 +33,9 @@ func main() {
 }
 
 func run() error {
+	if len(os.Args) > 1 && os.Args[1] == "healthcheck" {
+		return healthcheck()
+	}
 	cfg, err := config.Load(os.Args[1:], nil)
 	if err != nil {
 		return err
@@ -47,6 +52,34 @@ func run() error {
 	sctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	return n.Shutdown(sctx)
+}
+
+// healthcheck PINGs the local server; container images have no shell or
+// redis-cli, so the binary checks itself (`dcache healthcheck`).
+func healthcheck() error {
+	addr := os.Getenv("DCACHE_ADDR")
+	if addr == "" {
+		addr = ":6379"
+	}
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return err
+	}
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", port), 2*time.Second)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := conn.Write([]byte("PING\r\n")); err != nil {
+		return err
+	}
+	buf := make([]byte, 7)
+	n, err := io.ReadFull(conn, buf)
+	if err != nil || string(buf[:n]) != "+PONG\r\n" {
+		return fmt.Errorf("unexpected reply %q: %v", buf[:n], err)
+	}
+	return nil
 }
 
 func newLogger(cfg *config.Config) *slog.Logger {

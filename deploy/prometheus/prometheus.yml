@@ -1,0 +1,6 @@
+global:
+  scrape_interval: 5s
+scrape_configs:
+  - job_name: dcache
+    static_configs:
+      - targets: [node1:9121, node2:9121, node3:9121, replica1:9121, replica2:9121, replica3:9121]
