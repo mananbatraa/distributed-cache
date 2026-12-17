@@ -76,8 +76,11 @@ func healthcheck() error {
 	}
 	buf := make([]byte, 7)
 	n, err := io.ReadFull(conn, buf)
-	if err != nil || string(buf[:n]) != "+PONG\r\n" {
-		return fmt.Errorf("unexpected reply %q: %v", buf[:n], err)
+	if err != nil {
+		return fmt.Errorf("read PING reply: %w", err)
+	}
+	if string(buf[:n]) != "+PONG\r\n" {
+		return fmt.Errorf("unexpected PING reply %q", buf[:n])
 	}
 	return nil
 }
