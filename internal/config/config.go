@@ -28,7 +28,8 @@ type Config struct {
 	LogLevel      string
 	LogFormat     string
 
-	ReplicaOf string // standalone replication: follow this primary
+	ReplicaOf   string // standalone replication: follow this primary
+	ReplBacklog int64  // replication backlog bytes for partial resync, 0 = disabled
 
 	Cluster        bool
 	Seeds          []string
@@ -65,6 +66,7 @@ func Load(args []string, env getenv) (*Config, error) {
 		gossip      string
 		failTimeout string
 		cluster     string
+		backlog     string
 	)
 	fs.StringVar(&cfg.Addr, "addr", str("DCACHE_ADDR", ":6379"), "listen address (DCACHE_ADDR)")
 	fs.StringVar(&cfg.AdvertiseAddr, "advertise-addr", str("DCACHE_ADVERTISE_ADDR", ""), "address other nodes and clients use to reach this node (DCACHE_ADVERTISE_ADDR; default hostname:port)")
@@ -77,6 +79,7 @@ func Load(args []string, env getenv) (*Config, error) {
 	fs.StringVar(&cfg.LogLevel, "log-level", str("DCACHE_LOG_LEVEL", "info"), "debug, info, warn or error (DCACHE_LOG_LEVEL)")
 	fs.StringVar(&cfg.LogFormat, "log-format", str("DCACHE_LOG_FORMAT", "text"), "text or json (DCACHE_LOG_FORMAT)")
 	fs.StringVar(&cfg.ReplicaOf, "replicaof", str("DCACHE_REPLICAOF", ""), "standalone mode: replicate from host:port (DCACHE_REPLICAOF)")
+	fs.StringVar(&backlog, "repl-backlog-size", str("DCACHE_REPL_BACKLOG_SIZE", "1mb"), "replication backlog that lets a reconnecting replica resync partially, 0 = disabled (DCACHE_REPL_BACKLOG_SIZE)")
 	fs.StringVar(&cluster, "cluster", str("DCACHE_CLUSTER", "false"), "enable cluster mode (DCACHE_CLUSTER)")
 	fs.StringVar(&seeds, "seeds", str("DCACHE_SEEDS", ""), "comma-separated seed addresses (DCACHE_SEEDS)")
 	fs.StringVar(&cfg.Shard, "shard", str("DCACHE_SHARD", ""), "shard this node belongs to; default its node ID (DCACHE_SHARD)")
@@ -92,6 +95,11 @@ func Load(args []string, env getenv) (*Config, error) {
 	var err error
 	if cfg.MaxMemory, err = ParseBytes(maxMem); err != nil {
 		errs = append(errs, fmt.Errorf("maxmemory: %w", err))
+	}
+	if cfg.ReplBacklog, err = ParseBytes(backlog); err != nil {
+		errs = append(errs, fmt.Errorf("repl-backlog-size: %w", err))
+	} else if cfg.ReplBacklog > 1<<30 {
+		errs = append(errs, fmt.Errorf("repl-backlog-size: at most 1gb, got %q", backlog))
 	}
 	if cfg.Policy, err = store.ParseEvictionPolicy(policy); err != nil {
 		errs = append(errs, err)

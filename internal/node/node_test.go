@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -28,6 +29,7 @@ func baseConfig(id string) *config.Config {
 		Policy:         store.AllKeysLRU,
 		GossipInterval: 50 * time.Millisecond,
 		FailTimeout:    time.Second,
+		ReplBacklog:    1 << 20,
 	}
 }
 
@@ -112,6 +114,14 @@ func TestStandaloneReplication(t *testing.T) {
 	eventually(t, 5*time.Second, "replica link up", func() bool {
 		info, _ := rc.Info(ctx, "replication").Result()
 		return strings.Contains(info, "master_link_status:up") && strings.Contains(info, "role:slave")
+	})
+	// Once caught up, the replica's offset equals the primary's.
+	eventually(t, 5*time.Second, "offsets agree", func() bool {
+		pinfo, _ := pc.Info(ctx, "replication").Result()
+		rinfo, _ := rc.Info(ctx, "replication").Result()
+		off := "master_repl_offset:" + strconv.FormatInt(primary.Replication.Offset(), 10)
+		return strings.Contains(pinfo, off) && strings.Contains(pinfo, "repl_backlog_size:1048576") &&
+			strings.Contains(rinfo, "slave_repl_offset:"+strconv.FormatInt(primary.Replication.Offset(), 10))
 	})
 
 	// Promote the replica.

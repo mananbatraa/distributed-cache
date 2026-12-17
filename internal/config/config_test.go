@@ -16,7 +16,8 @@ func TestDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	if cfg.Addr != ":6379" || cfg.MaxMemory != 0 || cfg.Policy != store.AllKeysLRU || cfg.Shards != 64 ||
-		cfg.Cluster || cfg.VNodes != 160 || cfg.GossipInterval != 500*time.Millisecond || cfg.Shard != "n1" {
+		cfg.Cluster || cfg.VNodes != 160 || cfg.GossipInterval != 500*time.Millisecond || cfg.Shard != "n1" ||
+		cfg.ReplBacklog != 1<<20 {
 		t.Fatalf("defaults: %+v", cfg)
 	}
 }
@@ -61,6 +62,21 @@ func TestReplicaOfRejectedInClusterMode(t *testing.T) {
 	_, err := Load([]string{"--cluster=true", "--replicaof", "h:1"}, env(map[string]string{"DCACHE_NODE_ID": "n"}))
 	if err == nil || !strings.Contains(err.Error(), "replicaof") {
 		t.Fatalf("got %v", err)
+	}
+}
+
+func TestReplBacklogSize(t *testing.T) {
+	cfg, err := Load([]string{"--repl-backlog-size", "0"}, env(map[string]string{"DCACHE_NODE_ID": "n", "DCACHE_REPL_BACKLOG_SIZE": "8mb"}))
+	if err != nil || cfg.ReplBacklog != 0 {
+		t.Fatalf("flag 0 should disable the backlog: %+v, %v", cfg, err)
+	}
+	cfg, err = Load(nil, env(map[string]string{"DCACHE_NODE_ID": "n", "DCACHE_REPL_BACKLOG_SIZE": "8mb"}))
+	if err != nil || cfg.ReplBacklog != 8<<20 {
+		t.Fatalf("env 8mb: %+v, %v", cfg, err)
+	}
+	if _, err := Load([]string{"--repl-backlog-size", "2gb"}, env(map[string]string{"DCACHE_NODE_ID": "n"})); err == nil ||
+		!strings.Contains(err.Error(), "repl-backlog-size") {
+		t.Fatalf("2gb should be refused: %v", err)
 	}
 }
 

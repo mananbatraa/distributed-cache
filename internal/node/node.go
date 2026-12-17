@@ -49,7 +49,11 @@ func Start(cfg *config.Config, log *slog.Logger) (*Node, error) {
 	}
 	log = log.With("node", cfg.NodeID)
 	n := &Node{Config: cfg, log: log}
-	n.Replication = replication.New(replication.Config{Logger: log, ClusterManaged: cfg.Cluster})
+	backlog := int(cfg.ReplBacklog)
+	if backlog == 0 {
+		backlog = -1 // disabled
+	}
+	n.Replication = replication.New(replication.Config{Logger: log, ClusterManaged: cfg.Cluster, BacklogSize: backlog})
 	n.Store = store.New(store.Config{
 		Shards:    cfg.Shards,
 		MaxMemory: cfg.MaxMemory,
