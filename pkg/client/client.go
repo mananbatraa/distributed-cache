@@ -45,6 +45,9 @@ type Options struct {
 	RefreshInterval time.Duration
 	// PoolSize is the connection pool size per node (go-redis default if 0).
 	PoolSize int
+	// MaxRetries bounds how often one call is retried after a MOVED
+	// redirect or a transient failure (default 4; negative means never).
+	MaxRetries int
 	// DialTimeout, ReadTimeout and WriteTimeout apply to every node.
 	DialTimeout, ReadTimeout, WriteTimeout time.Duration
 }
@@ -65,6 +68,7 @@ type Client struct {
 	refreshMu sync.Mutex
 	lastFetch time.Time
 	redirects atomic.Uint64
+	retries   atomic.Uint64
 	refreshes atomic.Uint64
 	stop      chan struct{}
 	done      chan struct{}
@@ -74,6 +78,12 @@ type Client struct {
 func New(ctx context.Context, opts Options) (*Client, error) {
 	if len(opts.Seeds) == 0 {
 		return nil, errors.New("dcache: at least one seed address is required")
+	}
+	switch {
+	case opts.MaxRetries == 0:
+		opts.MaxRetries = 4
+	case opts.MaxRetries < 0:
+		opts.MaxRetries = 0
 	}
 	if opts.RefreshInterval == 0 {
 		opts.RefreshInterval = 30 * time.Second
@@ -198,12 +208,13 @@ func (c *Client) Shards() []string { return c.topo.Load().ring.Nodes() }
 // Stats reports routing counters.
 type Stats struct {
 	Redirects uint64 // MOVED replies followed
+	Retries   uint64 // calls repeated after a redirect or transient failure
 	Refreshes uint64 // successful topology loads
 }
 
 // Stats returns routing counters.
 func (c *Client) Stats() Stats {
-	return Stats{Redirects: c.redirects.Load(), Refreshes: c.refreshes.Load()}
+	return Stats{Redirects: c.redirects.Load(), Retries: c.retries.Load(), Refreshes: c.refreshes.Load()}
 }
 
 // route picks the node for key.
@@ -245,30 +256,69 @@ func isRetryable(err error) (movedTo string, retry bool) {
 	return "", true // I/O error
 }
 
-// do runs cmd against the owner of key, following one redirect.
+// do runs cmd against the owner of key. While a failover or rebalance is
+// in flight ownership can move more than once, so MOVED redirects are
+// followed and transient failures (I/O errors, CLUSTERDOWN, READONLY) are
+// retried against a refreshed topology with a short backoff, up to
+// MaxRetries times.
 func (c *Client) do(ctx context.Context, key string, write bool, cmd func(*redis.Client) error) error {
-	n, err := c.route(key, write)
-	if err != nil {
-		return err
+	var (
+		lastErr error
+		target  string // address from the last MOVED, tried before the ring
+	)
+	for attempt := 0; attempt <= c.opts.MaxRetries; attempt++ {
+		var n *redis.Client
+		if target != "" {
+			n = c.node(target, false)
+		} else {
+			var err error
+			if n, err = c.route(key, write); err != nil {
+				if lastErr != nil {
+					return lastErr
+				}
+				return err
+			}
+		}
+		err := cmd(n)
+		movedTo, retry := isRetryable(err)
+		if !retry {
+			return err
+		}
+		lastErr = err
+		if attempt == c.opts.MaxRetries {
+			break
+		}
+		if movedTo != "" {
+			// Follow the redirect at once, even if the refreshed topology
+			// still lags behind it.
+			c.redirects.Add(1)
+			target = movedTo
+		} else {
+			target = ""
+			if err := sleepCtx(ctx, backoff(attempt)); err != nil {
+				return lastErr
+			}
+		}
+		c.retries.Add(1)
+		_ = c.Refresh(ctx)
 	}
-	err = cmd(n)
-	movedTo, retry := isRetryable(err)
-	if !retry {
-		return err
+	return lastErr
+}
+
+// backoff is the wait before retry attempt+1: 10ms doubling, capped at 200ms.
+func backoff(attempt int) time.Duration {
+	return min(10*time.Millisecond<<attempt, 200*time.Millisecond)
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
 	}
-	if movedTo != "" {
-		c.redirects.Add(1)
-	}
-	_ = c.Refresh(ctx)
-	if movedTo != "" {
-		// Follow the redirect even if the refreshed topology still lags.
-		return cmd(c.node(movedTo, false))
-	}
-	n, rerr := c.route(key, write)
-	if rerr != nil {
-		return err
-	}
-	return cmd(n)
 }
 
 // Get returns the value of key or ErrNotFound.
