@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mananbatraa/distributed-cache/internal/clock"
 	"github.com/mananbatraa/distributed-cache/internal/cluster"
 	"github.com/mananbatraa/distributed-cache/internal/config"
 	"github.com/mananbatraa/distributed-cache/internal/metrics"
@@ -38,6 +39,7 @@ type Node struct {
 	cancel     context.CancelFunc
 	wg         sync.WaitGroup
 	stopOnce   sync.Once
+	clock      *clock.Coarse
 }
 
 // Start builds and starts a node. If cfg.Addr ends in ":0" a free port is
@@ -54,7 +56,9 @@ func Start(cfg *config.Config, log *slog.Logger) (*Node, error) {
 		backlog = -1 // disabled
 	}
 	n.Replication = replication.New(replication.Config{Logger: log, ClusterManaged: cfg.Cluster, BacklogSize: backlog})
+	n.clock = clock.NewCoarse(clock.DefaultResolution)
 	n.Store = store.New(store.Config{
+		Now:       n.clock.NowMilli,
 		Shards:    cfg.Shards,
 		MaxMemory: cfg.MaxMemory,
 		Policy:    cfg.Policy,
@@ -134,6 +138,7 @@ func Start(cfg *config.Config, log *slog.Logger) (*Node, error) {
 		n.goRun(func() { _ = n.metricsSrv.Serve(ml) })
 	}
 
+	n.goRun(func() { n.clock.Run(ctx) })
 	n.goRun(func() { n.Store.Run(ctx) })
 	n.goRun(func() {
 		if err := n.Server.Serve(l); err != nil {
