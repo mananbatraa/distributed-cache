@@ -1,0 +1,303 @@
+# dcache: a Redis-compatible distributed cache in Go
+
+[![CI](https://github.com/mananbatraa/distributed-cache/actions/workflows/ci.yml/badge.svg)](https://github.com/mananbatraa/distributed-cache/actions/workflows/ci.yml)
+
+dcache is an in-memory key-value cache that speaks the Redis protocol (RESP2),
+so `redis-cli`, `redis-benchmark`, go-redis and other Redis clients work with it
+unchanged, and that scales out over a cluster of nodes:
+
+- **Redis wire compatibility**: strings, counters and TTLs (`GET SET SETNX SETEX
+  GETSET GETDEL GETEX MGET MSET INCR DECR INCRBY APPEND STRLEN DEL EXISTS EXPIRE
+  PEXPIRE EXPIREAT TTL PTTL EXPIRETIME PERSIST KEYS SCAN TYPE`, `SET` with
+  `EX/PX/EXAT/PXAT/NX/XX/KEEPTTL/GET`), plus `PING INFO CONFIG GET HELLO CLIENT
+  COMMAND DBSIZE FLUSHALL`, inline commands and pipelining.
+- **Consistent hashing with virtual nodes**: 160 points per shard on a 64-bit
+  ring. The ring is laid out over the 16384 Redis Cluster hash slots, so the
+  cluster can describe itself with `CLUSTER SLOTS / SHARDS / NODES` and
+  **standard Redis Cluster clients route keys natively** (go-redis
+  `ClusterClient`, `redis-cli -c`, `redis-benchmark --cluster`).
+- **Primary-replica replication**: full sync spliced onto a live change stream
+  without pausing writes, replica lag tracking, read scaling with `READONLY`.
+- **Automatic failover**: gossip-based failure detection, replica promotion with
+  epochs, and a returning old primary demotes itself and resyncs.
+- **Cluster membership and rebalancing**: heartbeat gossip; when nodes join or
+  leave, keys move to their new owner, and a node that shuts down hands off its
+  keys (or its shard, if it has a replica) first.
+- **Memory limit with LRU eviction** (`allkeys-lru`, sampled across lock shards
+  like Redis' `maxmemory-samples`) or `noeviction`.
+- **TTL expiry, lazy and active**: expired keys vanish on access and a
+  background sampler reclaims keys nobody reads again.
+- **Go client SDK** (`pkg/client`) that builds the same ring locally and sends
+  each request straight to the owning node.
+- **Prometheus metrics**, a 6-node docker-compose cluster, and benchmarks
+  against real Redis.
+
+## Quick start
+
+### A 6-node cluster with Docker Compose
+
+Three shards, each with a primary and a replica:
+
+```bash
+docker compose up -d --build
+docker compose run --rm cli redis-cli -c -h node1 set user:1 alice
+docker compose run --rm cli redis-cli -c -h node3 get user:1        # follows MOVED
+docker compose run --rm cli redis-cli -h node1 cluster nodes
+docker compose run --rm cli redis-benchmark --cluster -h node1 -t set,get -q
+
+docker compose kill node1          # crash a primary ...
+docker compose run --rm cli redis-cli -h node2 cluster nodes        # ... replica1 is now master
+docker compose start node1         # node1 comes back as a replica of replica1
+
+docker compose --profile monitoring up -d prometheus   # http://localhost:9090
+```
+
+`scripts/compose-smoke.sh` runs all of this as an automated test (CI runs it).
+
+### One node
+
+```bash
+go run ./cmd/dcache --addr :6379 --maxmemory 256mb
+redis-cli set greeting hello EX 60
+redis-cli ttl greeting
+```
+
+### From Go
+
+Any Redis client works. With go-redis' cluster client:
+
+```go
+rdb := redis.NewClusterClient(&redis.ClusterOptions{Addrs: []string{"node1:6379"}})
+rdb.Set(ctx, "user:42", "alice", time.Hour)
+```
+
+Or with the dcache SDK, which routes with the ring itself:
+
+```go
+c, err := client.New(ctx, client.Options{Seeds: []string{"node1:6379"}, ReadFromReplicas: true})
+err = c.Set(ctx, "user:42", []byte("alice"), time.Hour)
+vals, err := c.MGet(ctx, "user:1", "user:2", "user:3") // one pipeline per shard, in parallel
+```
+
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph clients[Clients]
+        cli[redis-cli -c]
+        gr[go-redis ClusterClient]
+        sdk[dcache Go SDK]
+    end
+
+    subgraph shardA[Shard A]
+        pA[(node1 primary)]
+        rA[(replica1)]
+    end
+    subgraph shardB[Shard B]
+        pB[(node2 primary)]
+        rB[(replica2)]
+    end
+    subgraph shardC[Shard C]
+        pC[(node3 primary)]
+        rC[(replica3)]
+    end
+
+    cli -- "RESP, MOVED redirects" --> pA
+    gr -- "CLUSTER SLOTS, then direct" --> pB
+    sdk -- "DCACHE.TOPOLOGY, local ring" --> pC
+    pA -- "PSYNC stream" --> rA
+    pB -- "PSYNC stream" --> rB
+    pC -- "PSYNC stream" --> rC
+    pA <-. "gossip" .-> pB
+    pB <-. "gossip" .-> pC
+    pC <-. "gossip" .-> rA
+    prom[Prometheus] -. "/metrics" .-> pA & pB & pC
+```
+
+Inside one node:
+
+```mermaid
+flowchart TB
+    conn[TCP connection] --> rd[RESP reader<br/>arrays + inline, pipelined]
+    rd --> disp[dispatch: arity, READONLY check]
+    disp --> route{router: does this<br/>node own the key?}
+    route -- "no" --> moved[-MOVED slot host:port]
+    route -- "yes" --> cmd[command handler]
+    cmd --> store[(store: 64 lock shards<br/>map + LRU list + TTL index)]
+    store -- "effects, under shard lock,<br/>with per-shard seq numbers" --> repl[replication manager]
+    repl --> replicas[replica streams]
+    expiry[active expiry sampler] --> store
+    gossip[gossip + failure detector] --> view[cluster view:<br/>ring, primaries, replicas]
+    view --> route
+    view --> rebal[rebalancer: migrate keys<br/>this node no longer owns]
+    rebal --> store
+    store -. stats .-> metrics[Prometheus collector]
+```
+
+| Package | Responsibility |
+|---|---|
+| `internal/resp` | RESP2 reader (arrays, inline commands with quotes) and writer; fuzzed |
+| `internal/store` | sharded keyspace, LRU + memory accounting, eviction, lazy/active expiry, effect stream |
+| `internal/ring` | consistent-hash ring with virtual nodes over Redis hash slots, hash tags |
+| `internal/server` | TCP server, pipelining, command table, routing (MOVED/CROSSSLOT), INFO |
+| `internal/cluster` | gossip membership, failure detection, failover, rebalancing, `CLUSTER *` |
+| `internal/replication` | PSYNC full sync + change stream, ACK lag, `REPLICAOF`, `ROLE` |
+| `internal/metrics` | Prometheus counters, latency histograms, scrape-time gauges |
+| `internal/node` | wires a process together (used by the binary and integration tests) |
+| `pkg/client` | Go SDK with client-side ring routing |
+
+## Design decisions
+
+**Ring over hash slots.** A key's position on the ring is its Redis Cluster
+slot (`CRC16(key or {hash tag}) mod 16384`) shifted to `slot << 50`, so slots sit
+in order around the circle and each virtual node owns a contiguous slot range.
+It is still a consistent-hash ring (shards are placed by hashing
+`shard#i`, adding a shard moves about 1/N of the keys, and only to the new
+shard), but ownership becomes a precomputed 16384-entry table (O(1) lookup)
+and the layout can be published as `CLUSTER SLOTS`, which is what made
+off-the-shelf Redis Cluster clients work without any dcache code. Hash tags
+give multi-key commands the same guarantee as in Redis Cluster.
+
+**Effects, not commands, are replicated.** Every store mutation (including
+evictions and expirations) is reported as the full resulting state of the key:
+`SET k v PXAT <absolute ms>` or `DEL k`. That makes the stream idempotent,
+keeps TTLs exact on replicas regardless of lag, and lets the primary alone
+decide evictions (replicas ignore `maxmemory`, like Redis'
+`replica-ignore-maxmemory`).
+
+**Full sync without stopping writes.** A new replica's stream buffer is
+registered first; then each lock shard is copied under its own lock together
+with that shard's effect sequence number. Effects already contained in a
+shard's copy (sequence at or below the copy's) are skipped, newer ones are
+sent after the snapshot. Writes to other shards never wait, and the replica
+ends up exactly equal to the primary (tested under concurrent writers).
+
+**Approximated LRU.** Each of 64 lock shards keeps an exact LRU list; when
+memory is over the limit, the evictor samples the LRU tails of 5 random
+shards and evicts the oldest one. This is the same idea as Redis' sampled
+LRU, keeps every lock shard-local and costs O(1) per eviction.
+
+**Active expiry like Redis.** Every 100 ms each shard samples 20 keys that
+have a TTL and deletes the expired ones, repeating while more than a quarter
+of a sample was expired (bounded per cycle). Lazy expiry on access covers the
+rest.
+
+**Gossip membership.** Each node bumps a heartbeat counter every 500 ms and
+pushes its member table to two random peers, which merge by keeping the newer
+entry (`incarnation`, then heartbeat; the incarnation is the process start time,
+so a restarted node wins over its old self). A member silent for 3 s is dead
+and dropped from the ring; dead members are not gossiped, so they fade out. A
+graceful shutdown gossips `left` to every peer at once.
+
+**Failover with epochs.** Members are grouped into shards; the shard's primary
+is the alive primary with the highest epoch. If a shard has no primary for
+1 s, its lowest-ID replica promotes itself with `epoch = max seen + 1` (at once
+if the primary left gracefully). A recovered old primary sees the higher
+epoch, demotes itself, flushes and resyncs from the new primary.
+
+**Rebalancing with NX restores.** After every view change (and every 10 s as
+a safety net) a primary scans its keys and pipelines any key it no longer
+owns to the owner with `DCACHE.RESTORE key expire-at value`, which only sets
+the key if the owner does not have it yet, so a value written on the new
+owner after the ring changed is never overwritten. The local copy is then
+deleted only if it was not modified in the meantime.
+
+### Consistency trade-offs (it is a cache)
+
+- Replication is asynchronous: a primary crash can lose its last
+  acknowledged writes, and replica reads (`READONLY`) can be slightly stale.
+- Failure detection has no quorum, so a network partition can produce two
+  primaries for a shard until it heals; the higher epoch then wins and the
+  other side's writes are discarded.
+- During rebalancing a key deleted on its new owner can be resurrected by an
+  in-flight migration of the old value, and multi-key `MSETNX` is not atomic
+  across lock shards.
+- A replica reconnect always does a full resync (no partial-resync backlog yet).
+
+## Configuration
+
+Every flag has a `DCACHE_*` environment variable; flags win. `dcache -h`
+lists them all.
+
+| Flag / env | Default | Meaning |
+|---|---|---|
+| `--addr` / `DCACHE_ADDR` | `:6379` | RESP listen address |
+| `--advertise-addr` / `DCACHE_ADVERTISE_ADDR` | hostname:port | address peers and clients are redirected to |
+| `--node-id` / `DCACHE_NODE_ID` | hostname | unique node name |
+| `--maxmemory` / `DCACHE_MAXMEMORY` | `0` (unlimited) | e.g. `256mb`, `2gb` |
+| `--maxmemory-policy` / `DCACHE_MAXMEMORY_POLICY` | `allkeys-lru` | or `noeviction` |
+| `--cluster` / `DCACHE_CLUSTER` | `false` | enable cluster mode |
+| `--seeds` / `DCACHE_SEEDS` | | comma-separated peers to join through |
+| `--shard` / `DCACHE_SHARD` | node ID | shard this node serves |
+| `--role` / `DCACHE_ROLE` | `primary` | `replica` to join a shard as a replica |
+| `--replicaof` / `DCACHE_REPLICAOF` | | standalone replication from `host:port` |
+| `--vnodes` / `DCACHE_VNODES` | `160` | virtual nodes per shard |
+| `--gossip-interval`, `--fail-timeout` | `500ms`, `3s` | membership timing |
+| `--metrics-addr` / `DCACHE_METRICS_ADDR` | `:9121` | Prometheus `/metrics` and `/healthz` |
+| `--shards`, `--maxclients` | `64`, `10000` | lock shards, client limit |
+| `--log-level`, `--log-format` | `info`, `text` | `json` for structured logs |
+
+## Metrics
+
+`/metrics` on the metrics port exposes, per node: `dcache_commands_total{cmd}`,
+`dcache_command_duration_seconds{cmd}` (histogram), `dcache_keys`,
+`dcache_used_memory_bytes`, `dcache_maxmemory_bytes`,
+`dcache_keyspace_hits_total` / `misses_total`, `dcache_evicted_keys_total`,
+`dcache_expired_keys_total`, `dcache_connected_clients`,
+`dcache_cluster_alive_members`, `dcache_cluster_shards`,
+`dcache_cluster_is_primary`, `dcache_cluster_keys_migrated_total`,
+`dcache_cluster_failovers_total`, `dcache_replication_connected_replicas`,
+`dcache_replication_max_lag_bytes`, `dcache_replication_link_up`, plus Go
+runtime and process metrics. `INFO` reports the same figures in Redis format.
+
+## Benchmarks
+
+`bench/run.sh` starts a real Redis and dcache side by side and runs
+`redis-benchmark` against both, single node and as 3-shard clusters (Redis
+Cluster vs dcache cluster, both driven by `redis-benchmark --cluster`).
+Latest run ([bench/results.md](bench/results.md)), 200k requests per test,
+50 clients, 64-byte values, everything (servers and load generator) on one
+4-CPU VM, so absolute numbers are modest and noisy:
+
+| Target | Test | Requests/s | p50 ms | p99 ms |
+|---|---|---:|---:|---:|
+| Redis 7.0, pipeline 1 | SET | 147,493 | 0.167 | 0.367 |
+| dcache, pipeline 1 | SET | 131,666 | 0.207 | 0.575 |
+| Redis 7.0, pipeline 1 | GET | 159,363 | 0.159 | 0.271 |
+| dcache, pipeline 1 | GET | 118,835 | 0.239 | 1.263 |
+| Redis 7.0, pipeline 16 | SET | 709,220 | 1.047 | 1.615 |
+| dcache, pipeline 16 | SET | 975,610 | 0.631 | 4.727 |
+| Redis 7.0, pipeline 16 | GET | 809,717 | 0.863 | 1.943 |
+| dcache, pipeline 16 | GET | 1,041,667 | 0.519 | 5.207 |
+| Redis Cluster x3, pipeline 16 | GET | 800,000 | 0.327 | 0.983 |
+| dcache cluster x3, pipeline 16 | GET | 796,813 | 0.415 | 5.791 |
+
+What the numbers say: without pipelining both are bound by per-request
+syscalls and land in the same range, Redis ahead. With pipelining dcache's
+throughput passes single-threaded Redis because its 64 lock shards let all
+cores execute commands, but its p99 is several times higher (Go scheduler and
+GC pauses versus Redis' single event loop). The full table, including INCR
+and MSET, is in [bench/results.md](bench/results.md).
+
+Go micro-benchmarks: `go test ./internal/... -run '^$' -bench .`
+
+## Testing
+
+```bash
+go test -race ./...                       # unit + integration (real TCP clusters in-process)
+go test ./internal/resp -fuzz FuzzReadCommand
+./scripts/compose-smoke.sh                # 6-node docker cluster end to end
+./bench/run.sh                            # benchmarks vs Redis
+```
+
+Highlights: go-redis and the real `redis-cli` binary are used as test
+clients; replication is checked to produce an identical keyspace under
+concurrent writes, with TTLs and evictions; cluster tests run go-redis'
+`ClusterClient` against 3 nodes, add a node and check that keys migrate with
+their TTLs and none are lost, shut a node down and check its keys are handed
+off, and kill a primary to check its replica takes over with the data and the
+old primary rejoins as a replica.
+
+## Project status
+
+See [PROGRESS.md](PROGRESS.md) for what is done and what is next.
