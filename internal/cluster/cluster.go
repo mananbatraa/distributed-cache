@@ -1,0 +1,491 @@
+package cluster
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math/rand/v2"
+	"slices"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/mananbatraa/distributed-cache/internal/peer"
+	"github.com/mananbatraa/distributed-cache/internal/server"
+	"github.com/mananbatraa/distributed-cache/internal/store"
+)
+
+// Config configures a cluster node.
+type Config struct {
+	Self              Member        // ID, Addr (advertised host:port), Shard, Role
+	Seeds             []string      // addresses to contact at start-up
+	VNodes            int           // virtual nodes per shard on the ring
+	GossipInterval    time.Duration // default 500ms
+	Fanout            int           // peers contacted per round, default 2
+	FailTimeout       time.Duration // heartbeat silence before a member is dead, default 3s
+	FailoverDelay     time.Duration // extra wait before a replica promotes itself, default 1s
+	RebalanceInterval time.Duration // periodic safety-net rebalance, default 10s
+	MigrateBatch      int           // keys per migration pipeline, default 256
+	Logger            *slog.Logger
+	// OnRole is called whenever this node's role or its shard's primary
+	// address changes (replication follows it).
+	OnRole func(role Role, primaryAddr string)
+	// OnView is called after every layout change (metrics).
+	OnView func(*View)
+}
+
+// Stats are cumulative cluster counters.
+type Stats struct {
+	GossipRounds  uint64
+	GossipErrors  uint64
+	KeysMigrated  uint64
+	MigrateErrors uint64
+	ViewChanges   uint64
+	Failovers     uint64
+	RebalanceRuns uint64
+}
+
+// Cluster runs membership, routing and rebalancing for one node.
+type Cluster struct {
+	cfg     Config
+	members *Membership
+	view    atomic.Pointer[View]
+	peers   *peer.Client
+	srv     *server.Server
+	store   *store.Store
+	log     *slog.Logger
+
+	kick          chan struct{}
+	mu            sync.Mutex
+	lastRole      Role
+	lastPrimary   string
+	sawPrimary    bool
+	missingSince  time.Time
+	gossipRounds  atomic.Uint64
+	gossipErrors  atomic.Uint64
+	migrated      atomic.Uint64
+	migrateErrors atomic.Uint64
+	viewChanges   atomic.Uint64
+	failovers     atomic.Uint64
+	rebalances    atomic.Uint64
+	leaving       atomic.Bool
+}
+
+// New creates a cluster node and registers its commands and router on srv.
+func New(cfg Config, srv *server.Server, st *store.Store) (*Cluster, error) {
+	if cfg.Self.ID == "" || cfg.Self.Addr == "" {
+		return nil, errors.New("cluster: node ID and advertised address are required")
+	}
+	if cfg.Self.Shard == "" {
+		cfg.Self.Shard = cfg.Self.ID
+	}
+	if cfg.Self.Role == "" {
+		cfg.Self.Role = Primary
+	}
+	if cfg.Self.Role != Primary && cfg.Self.Role != Replica {
+		return nil, fmt.Errorf("cluster: unknown role %q", cfg.Self.Role)
+	}
+	if cfg.GossipInterval <= 0 {
+		cfg.GossipInterval = 500 * time.Millisecond
+	}
+	if cfg.Fanout <= 0 {
+		cfg.Fanout = 2
+	}
+	if cfg.FailTimeout <= 0 {
+		cfg.FailTimeout = 3 * time.Second
+	}
+	if cfg.FailoverDelay <= 0 {
+		cfg.FailoverDelay = time.Second
+	}
+	if cfg.RebalanceInterval <= 0 {
+		cfg.RebalanceInterval = 10 * time.Second
+	}
+	if cfg.MigrateBatch <= 0 {
+		cfg.MigrateBatch = 256
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.New(slog.DiscardHandler)
+	}
+	cfg.Self.Heartbeat = 1
+	if cfg.Self.Incarnation == 0 {
+		cfg.Self.Incarnation = time.Now().UnixNano()
+	}
+	c := &Cluster{
+		cfg:     cfg,
+		members: NewMembership(cfg.Self, cfg.FailTimeout, nil),
+		peers:   peer.NewClient(),
+		srv:     srv,
+		store:   st,
+		log:     cfg.Logger,
+		kick:    make(chan struct{}, 1),
+	}
+	c.view.Store(c.members.View(cfg.VNodes))
+	c.registerCommands()
+	srv.SetRouter(c)
+	return c, nil
+}
+
+// View returns the current layout.
+func (c *Cluster) View() *View { return c.view.Load() }
+
+// Members lists known members with liveness.
+func (c *Cluster) Members() []MemberInfo { return c.members.Members() }
+
+// Stats returns cumulative counters.
+func (c *Cluster) Stats() Stats {
+	return Stats{
+		GossipRounds:  c.gossipRounds.Load(),
+		GossipErrors:  c.gossipErrors.Load(),
+		KeysMigrated:  c.migrated.Load(),
+		MigrateErrors: c.migrateErrors.Load(),
+		ViewChanges:   c.viewChanges.Load(),
+		Failovers:     c.failovers.Load(),
+		RebalanceRuns: c.rebalances.Load(),
+	}
+}
+
+// Locate implements server.Router.
+func (c *Cluster) Locate(key []byte, write, replicaOK bool) (string, bool) {
+	v := c.view.Load()
+	shard := v.Ring.Owner(key)
+	p, ok := v.Primaries[shard]
+	if !ok {
+		return "", false
+	}
+	if p.ID == v.Self.ID && !c.leaving.Load() {
+		return "", true
+	}
+	if !write && replicaOK && v.Self.Shard == shard && v.Self.Role == Replica {
+		return "", true
+	}
+	return p.Addr, false
+}
+
+// Run gossips, detects failures and rebalances until ctx is done.
+func (c *Cluster) Run(ctx context.Context) {
+	c.refresh()
+	go c.rebalanceLoop(ctx)
+	c.gossipRound(ctx) // join quickly
+	t := time.NewTicker(c.cfg.GossipInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			if c.members.Tick() {
+				c.refresh()
+			}
+			c.gossipRound(ctx)
+			c.checkFailover()
+		}
+	}
+}
+
+// Meet adds addr as a gossip target (CLUSTER MEET).
+func (c *Cluster) Meet(ctx context.Context, addr string) error {
+	return c.gossipWith(ctx, addr)
+}
+
+func (c *Cluster) gossipRound(ctx context.Context) {
+	c.gossipRounds.Add(1)
+	v := c.view.Load()
+	var targets []string
+	for _, m := range v.Alive {
+		if m.ID != v.Self.ID {
+			targets = append(targets, m.Addr)
+		}
+	}
+	rand.Shuffle(len(targets), func(i, j int) { targets[i], targets[j] = targets[j], targets[i] })
+	if len(targets) > c.cfg.Fanout {
+		targets = targets[:c.cfg.Fanout]
+	}
+	// Seeds bootstrap a lonely node, and are revisited now and then so a
+	// partitioned cluster heals.
+	if len(targets) == 0 || c.gossipRounds.Load()%10 == 0 {
+		for _, s := range c.cfg.Seeds {
+			if s != v.Self.Addr && !slices.Contains(targets, s) {
+				targets = append(targets, s)
+			}
+		}
+	}
+	var wg sync.WaitGroup
+	for _, addr := range targets {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := c.gossipWith(ctx, addr); err != nil {
+				c.gossipErrors.Add(1)
+				c.log.Debug("gossip failed", "peer", addr, "err", err)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func (c *Cluster) gossipWith(ctx context.Context, addr string) error {
+	payload, err := json.Marshal(c.members.Digest())
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, c.cfg.GossipInterval*2)
+	defer cancel()
+	v, err := c.peers.Do(ctx, addr, []byte("DCACHE.GOSSIP"), payload)
+	if err != nil {
+		return err
+	}
+	var theirs []Member
+	if err := json.Unmarshal(v.Str, &theirs); err != nil {
+		return fmt.Errorf("bad gossip reply: %w", err)
+	}
+	if c.members.Merge(theirs) {
+		c.refresh()
+	}
+	return nil
+}
+
+// refresh recomputes the view and reacts to changes.
+func (c *Cluster) refresh() {
+	nv := c.members.View(c.cfg.VNodes)
+	old := c.view.Swap(nv)
+	if old != nil && viewsEqual(old, nv) {
+		return
+	}
+	c.viewChanges.Add(1)
+	c.log.Info("cluster view changed", "shards", nv.Ring.Nodes(), "alive", len(nv.Alive))
+	if c.cfg.OnView != nil {
+		c.cfg.OnView(nv)
+	}
+	c.notifyRole(nv)
+	select {
+	case c.kick <- struct{}{}:
+	default:
+	}
+}
+
+func viewsEqual(a, b *View) bool {
+	if !a.Ring.Equal(b.Ring) || len(a.Alive) != len(b.Alive) || a.Self.Role != b.Self.Role {
+		return false
+	}
+	for i := range a.Alive {
+		x, y := a.Alive[i], b.Alive[i]
+		if x.ID != y.ID || x.Addr != y.Addr || x.Role != y.Role || x.Epoch != y.Epoch || x.Shard != y.Shard {
+			return false
+		}
+	}
+	for s, p := range a.Primaries {
+		if b.Primaries[s].ID != p.ID {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *Cluster) notifyRole(v *View) {
+	role := v.Self.Role
+	primaryAddr := ""
+	if p, ok := v.Primaries[v.Self.Shard]; ok && p.ID != v.Self.ID {
+		primaryAddr = p.Addr
+	}
+	c.mu.Lock()
+	changed := role != c.lastRole || primaryAddr != c.lastPrimary
+	c.lastRole, c.lastPrimary = role, primaryAddr
+	c.mu.Unlock()
+	if changed && c.cfg.OnRole != nil {
+		c.cfg.OnRole(role, primaryAddr)
+	}
+}
+
+// checkFailover promotes this replica if its shard lost its primary, and
+// demotes this primary if another primary of the shard has a newer epoch.
+func (c *Cluster) checkFailover() {
+	if c.leaving.Load() {
+		return
+	}
+	v := c.view.Load()
+	self := v.Self
+	p, hasPrimary := v.Primaries[self.Shard]
+	switch self.Role {
+	case Primary:
+		if hasPrimary && p.ID != self.ID {
+			c.log.Warn("demoting to replica: shard has a newer primary", "primary", p.ID, "epoch", p.Epoch)
+			c.members.UpdateSelf(func(m *Member) { m.Role = Replica })
+			c.refresh()
+		}
+	case Replica:
+		if !c.shouldPromote(v, hasPrimary) {
+			return
+		}
+		epoch := c.members.MaxEpoch(self.Shard) + 1
+		c.log.Warn("primary lost: promoting self", "shard", self.Shard, "epoch", epoch)
+		c.members.UpdateSelf(func(m *Member) { m.Role = Primary; m.Epoch = epoch })
+		c.failovers.Add(1)
+		c.refresh()
+	}
+}
+
+func (c *Cluster) shouldPromote(v *View, hasPrimary bool) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if hasPrimary {
+		c.sawPrimary = true
+		c.missingSince = time.Time{}
+		return false
+	}
+	if !c.sawPrimary {
+		return false // never had a primary: still joining
+	}
+	if c.missingSince.IsZero() {
+		c.missingSince = time.Now()
+	}
+	if time.Since(c.missingSince) < c.cfg.FailoverDelay && !c.primaryLeft(v.Self.Shard) {
+		return false
+	}
+	// The lowest-ID alive replica of the shard takes over.
+	for _, r := range v.Replicas[v.Self.Shard] {
+		if r.ID < v.Self.ID {
+			return false
+		}
+	}
+	c.missingSince = time.Time{}
+	return true
+}
+
+// primaryLeft reports whether the shard's last primary left gracefully, in
+// which case a replica promotes without waiting.
+func (c *Cluster) primaryLeft(shard string) bool {
+	for _, m := range c.members.Members() {
+		if m.Shard == shard && m.Role == Primary && m.Status == Gone {
+			return true
+		}
+	}
+	return false
+}
+
+// Leave announces a graceful departure. A primary with replicas hands its
+// shard to a replica; a primary without replicas first migrates its keys
+// to their new owners. ctx bounds the whole operation.
+func (c *Cluster) Leave(ctx context.Context) error {
+	v := c.view.Load()
+	hasReplica := len(v.Replicas[v.Self.Shard]) > 0
+	c.leaving.Store(true)
+	c.members.UpdateSelf(func(m *Member) { m.Left = true })
+	c.refresh()
+	// Tell everyone directly instead of waiting for gossip to spread.
+	var wg sync.WaitGroup
+	for _, m := range v.Alive {
+		if m.ID == v.Self.ID {
+			continue
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = c.gossipWith(ctx, m.Addr)
+		}()
+	}
+	wg.Wait()
+	var err error
+	if v.Self.Role == Primary && !hasReplica {
+		err = c.rebalance(ctx)
+		if n := c.store.Len(); n > 0 && err == nil {
+			err = fmt.Errorf("%d keys could not be handed off", n)
+		}
+	}
+	c.peers.Close()
+	return err
+}
+
+func (c *Cluster) rebalanceLoop(ctx context.Context) {
+	t := time.NewTicker(c.cfg.RebalanceInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-c.kick:
+		case <-t.C:
+		}
+		if c.leaving.Load() {
+			continue
+		}
+		if err := c.rebalance(ctx); err != nil {
+			c.log.Warn("rebalance incomplete", "err", err)
+		}
+	}
+}
+
+// rebalance sends every local key that this node no longer owns to its
+// owner's primary. Keys are restored with NX semantics, so a value the
+// owner already has (written there after the ring changed) wins, and the
+// local copy is removed only if it was not overwritten in the meantime.
+func (c *Cluster) rebalance(ctx context.Context) error {
+	v := c.view.Load()
+	if v.Self.Role != Primary && !c.leaving.Load() {
+		return nil // replicas mirror their primary
+	}
+	if v.Ring.Len() == 0 {
+		return nil
+	}
+	c.rebalances.Add(1)
+	type batch struct {
+		items []store.Item
+	}
+	var firstErr error
+	for i := range c.store.ShardCount() {
+		items, _ := c.store.SnapshotShard(i)
+		byAddr := map[string]*batch{}
+		for _, it := range items {
+			p, ok := v.PrimaryOf([]byte(it.Key))
+			if !ok {
+				continue
+			}
+			if p.ID == v.Self.ID && !c.leaving.Load() {
+				continue
+			}
+			b := byAddr[p.Addr]
+			if b == nil {
+				b = &batch{}
+				byAddr[p.Addr] = b
+			}
+			b.items = append(b.items, it)
+		}
+		for addr, b := range byAddr {
+			for start := 0; start < len(b.items); start += c.cfg.MigrateBatch {
+				end := min(start+c.cfg.MigrateBatch, len(b.items))
+				if err := c.migrate(ctx, addr, b.items[start:end]); err != nil {
+					c.migrateErrors.Add(1)
+					if firstErr == nil {
+						firstErr = fmt.Errorf("migrate to %s: %w", addr, err)
+					}
+					break
+				}
+			}
+		}
+	}
+	return firstErr
+}
+
+func (c *Cluster) migrate(ctx context.Context, addr string, items []store.Item) error {
+	cmds := make([][][]byte, len(items))
+	for i, it := range items {
+		cmds[i] = [][]byte{[]byte("DCACHE.RESTORE"), []byte(it.Key), []byte(strconv.FormatInt(it.ExpireAt, 10)), it.Val}
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	replies, err := c.peers.Pipeline(ctx, addr, cmds)
+	if err != nil {
+		return err
+	}
+	for i, r := range replies {
+		if r.Type == '-' {
+			return fmt.Errorf("%s", r.Str)
+		}
+		if c.store.DeleteIf(items[i].Key, items[i].Val) {
+			c.migrated.Add(1)
+		}
+	}
+	return nil
+}

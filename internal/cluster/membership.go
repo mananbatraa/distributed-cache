@@ -1,0 +1,308 @@
+// Package cluster turns independent dcache nodes into one keyspace.
+//
+// Membership is gossip-based (heartbeat gossip in the style of van Renesse
+// et al.): every node bumps its own heartbeat counter each round and sends
+// its member table to a few random peers, which merge it by keeping the
+// higher heartbeat per member. A member whose heartbeat has not advanced
+// for FailTimeout is considered dead; a node that shuts down gossips a
+// "left" flag so it is removed at once.
+//
+// Members are grouped into shards. Each shard has one primary (the alive
+// primary with the highest epoch) and any number of replicas. The ring is
+// built from the shards that have an alive primary, so a key belongs to a
+// shard, and is served by that shard's primary (and, for reads on
+// READONLY connections, by its replicas). When a primary dies, its
+// lowest-ID alive replica promotes itself with a higher epoch; a returning
+// old primary sees the higher epoch and demotes itself to a replica.
+package cluster
+
+import (
+	"cmp"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/mananbatraa/distributed-cache/internal/ring"
+)
+
+// Role is a member's role within its shard.
+type Role string
+
+// Roles.
+const (
+	Primary Role = "primary"
+	Replica Role = "replica"
+)
+
+// Member is the gossiped description of one node.
+type Member struct {
+	ID    string `json:"id"`
+	Addr  string `json:"addr"`
+	Shard string `json:"shard"`
+	Role  Role   `json:"role"`
+	Epoch uint64 `json:"epoch"`
+	// Incarnation identifies one run of the process (its start time), so a
+	// restarted node's fresh heartbeat counter still beats the old one.
+	Incarnation int64  `json:"inc"`
+	Heartbeat   uint64 `json:"hb"`
+	Left        bool   `json:"left,omitempty"`
+}
+
+// newer reports whether a describes a later state of the member than b.
+func newer(a, b Member) bool {
+	if a.Incarnation != b.Incarnation {
+		return a.Incarnation > b.Incarnation
+	}
+	return a.Heartbeat > b.Heartbeat
+}
+
+// Status is a member's liveness as seen locally.
+type Status string
+
+// Liveness states.
+const (
+	Alive Status = "alive"
+	Dead  Status = "dead"
+	Gone  Status = "left"
+)
+
+type memberState struct {
+	Member
+	updated time.Time // when Heartbeat last advanced
+	status  Status
+}
+
+// Membership is the local member table. It is safe for concurrent use.
+type Membership struct {
+	mu             sync.Mutex
+	self           string
+	members        map[string]*memberState
+	maxEpoch       map[string]uint64 // highest epoch ever seen per shard
+	failTimeout    time.Duration
+	cleanupTimeout time.Duration
+	now            func() time.Time
+}
+
+// NewMembership creates a table containing only self.
+func NewMembership(self Member, failTimeout time.Duration, now func() time.Time) *Membership {
+	if now == nil {
+		now = time.Now
+	}
+	m := &Membership{
+		self:           self.ID,
+		members:        map[string]*memberState{},
+		maxEpoch:       map[string]uint64{},
+		failTimeout:    failTimeout,
+		cleanupTimeout: 10 * failTimeout,
+		now:            now,
+	}
+	m.members[self.ID] = &memberState{Member: self, updated: now(), status: Alive}
+	m.maxEpoch[self.Shard] = self.Epoch
+	return m
+}
+
+// Self returns the local member.
+func (m *Membership) Self() Member {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.members[m.self].Member
+}
+
+// UpdateSelf changes the local member and bumps its heartbeat so the
+// change wins everywhere it is gossiped.
+func (m *Membership) UpdateSelf(f func(*Member)) Member {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s := m.members[m.self]
+	f(&s.Member)
+	s.Heartbeat++
+	s.updated = m.now()
+	if s.Epoch > m.maxEpoch[s.Shard] {
+		m.maxEpoch[s.Shard] = s.Epoch
+	}
+	return s.Member
+}
+
+// Tick advances the local heartbeat and updates liveness of the others.
+// It reports whether any member's status changed.
+func (m *Membership) Tick() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := m.now()
+	self := m.members[m.self]
+	self.Heartbeat++
+	self.updated = now
+	changed := false
+	for id, s := range m.members {
+		if id == m.self {
+			continue
+		}
+		age := now.Sub(s.updated)
+		switch {
+		case s.status == Alive && age > m.failTimeout:
+			s.status = Dead
+			changed = true
+		case s.status != Alive && age > m.cleanupTimeout:
+			delete(m.members, id)
+		}
+	}
+	return changed
+}
+
+// Digest returns the members worth gossiping: everyone not known dead.
+// Dead members are not repeated, so they fade out of the cluster.
+func (m *Membership) Digest() []Member {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]Member, 0, len(m.members))
+	for _, s := range m.members {
+		if s.status != Dead {
+			out = append(out, s.Member)
+		}
+	}
+	slices.SortFunc(out, func(a, b Member) int { return cmp.Compare(a.ID, b.ID) })
+	return out
+}
+
+// Merge folds a peer's digest into the table and reports whether the
+// alive set or any alive member's description changed.
+func (m *Membership) Merge(in []Member) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := m.now()
+	changed := false
+	for _, in := range in {
+		if in.ID == "" {
+			continue
+		}
+		if in.Epoch > m.maxEpoch[in.Shard] {
+			m.maxEpoch[in.Shard] = in.Epoch
+		}
+		if in.ID == m.self {
+			// Someone remembers a newer heartbeat of ours (we restarted):
+			// jump past it so our current state wins.
+			s := m.members[m.self]
+			if in.Incarnation == s.Incarnation && in.Heartbeat >= s.Heartbeat {
+				s.Heartbeat = in.Heartbeat + 1
+			}
+			continue
+		}
+		cur, ok := m.members[in.ID]
+		if !ok {
+			st := Alive
+			if in.Left {
+				st = Gone
+			}
+			m.members[in.ID] = &memberState{Member: in, updated: now, status: st}
+			changed = changed || st == Alive
+			continue
+		}
+		if !newer(in, cur.Member) {
+			continue
+		}
+		before := cur.Member
+		beforeStatus := cur.status
+		cur.Member = in
+		cur.updated = now
+		if in.Left {
+			cur.status = Gone
+		} else {
+			cur.status = Alive
+		}
+		if cur.status != beforeStatus || before.Addr != in.Addr || before.Role != in.Role ||
+			before.Epoch != in.Epoch || before.Shard != in.Shard {
+			changed = true
+		}
+	}
+	return changed
+}
+
+// MemberInfo is a member plus its local liveness.
+type MemberInfo struct {
+	Member
+	Status   Status
+	LastSeen time.Time
+}
+
+// Members lists every known member sorted by ID.
+func (m *Membership) Members() []MemberInfo {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]MemberInfo, 0, len(m.members))
+	for _, s := range m.members {
+		out = append(out, MemberInfo{Member: s.Member, Status: s.status, LastSeen: s.updated})
+	}
+	slices.SortFunc(out, func(a, b MemberInfo) int { return cmp.Compare(a.ID, b.ID) })
+	return out
+}
+
+// MaxEpoch is the highest epoch seen for shard.
+func (m *Membership) MaxEpoch(shard string) uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.maxEpoch[shard]
+}
+
+// View is an immutable snapshot of the cluster layout derived from the
+// alive members.
+type View struct {
+	Self      Member
+	Ring      *ring.Ring          // shard names that have an alive primary
+	Primaries map[string]Member   // shard -> primary
+	Replicas  map[string][]Member // shard -> alive replicas, sorted by ID
+	Alive     []Member
+}
+
+// View computes the current layout. vnodes configures the ring.
+func (m *Membership) View(vnodes int) *View {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	v := &View{
+		Self:      m.members[m.self].Member,
+		Primaries: map[string]Member{},
+		Replicas:  map[string][]Member{},
+	}
+	for _, s := range m.members {
+		if s.status != Alive || s.Left {
+			continue
+		}
+		v.Alive = append(v.Alive, s.Member)
+	}
+	slices.SortFunc(v.Alive, func(a, b Member) int { return cmp.Compare(a.ID, b.ID) })
+	for _, mem := range v.Alive {
+		if mem.Role != Primary {
+			continue
+		}
+		cur, ok := v.Primaries[mem.Shard]
+		if !ok || mem.Epoch > cur.Epoch || (mem.Epoch == cur.Epoch && mem.ID < cur.ID) {
+			v.Primaries[mem.Shard] = mem
+		}
+	}
+	for _, mem := range v.Alive {
+		if p, ok := v.Primaries[mem.Shard]; ok && p.ID == mem.ID {
+			continue
+		}
+		// Losing primaries (stale epoch) are listed as replicas until they
+		// demote themselves.
+		v.Replicas[mem.Shard] = append(v.Replicas[mem.Shard], mem)
+	}
+	shards := make([]string, 0, len(v.Primaries))
+	for s := range v.Primaries {
+		shards = append(shards, s)
+	}
+	v.Ring = ring.New(vnodes, shards...)
+	return v
+}
+
+// PrimaryOf returns the primary serving key.
+func (v *View) PrimaryOf(key []byte) (Member, bool) {
+	shard := v.Ring.Owner(key)
+	p, ok := v.Primaries[shard]
+	return p, ok
+}
+
+// IsPrimary reports whether self is the elected primary of its shard.
+func (v *View) IsPrimary() bool {
+	p, ok := v.Primaries[v.Self.Shard]
+	return ok && p.ID == v.Self.ID
+}
