@@ -1,0 +1,420 @@
+// Package server is dcache's RESP front end: it accepts TCP connections,
+// decodes pipelined requests, routes keys (answering MOVED for keys another
+// cluster node owns), enforces read-only mode on replicas and dispatches to
+// command handlers that operate on the store.
+package server
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/mananbatraa/distributed-cache/internal/resp"
+	"github.com/mananbatraa/distributed-cache/internal/store"
+)
+
+// Version is reported by INFO and HELLO.
+const Version = "0.1.0"
+
+// RedisCompatVersion is reported as redis_version: the Redis release whose
+// command semantics dcache follows for the commands it implements.
+const RedisCompatVersion = "7.2.0"
+
+// Router decides which node serves a key. Locate returns local=true when
+// this node may serve the key for the given access; otherwise addr is the
+// node to redirect the client to. A nil Router means single-node mode.
+type Router interface {
+	Locate(key []byte, write bool) (addr string, local bool)
+}
+
+// Observer receives per-command measurements (Prometheus in production).
+type Observer interface {
+	Command(name string, d time.Duration)
+	ConnOpened()
+	ConnClosed()
+	Rejected()
+}
+
+type nopObserver struct{}
+
+func (nopObserver) Command(string, time.Duration) {}
+func (nopObserver) ConnOpened()                   {}
+func (nopObserver) ConnClosed()                   {}
+func (nopObserver) Rejected()                     {}
+
+// Config configures a Server.
+type Config struct {
+	Store      *store.Store
+	Router     Router
+	Observer   Observer
+	Logger     *slog.Logger
+	MaxClients int    // 0 means unlimited
+	NodeID     string // reported in INFO
+	// InfoExtra lets the cluster and replication layers add INFO sections.
+	InfoExtra func(section string) []string
+}
+
+// Server serves the RESP protocol.
+type Server struct {
+	store      *store.Store
+	router     Router
+	obs        Observer
+	log        *slog.Logger
+	maxClients int
+	nodeID     string
+	infoExtra  func(string) []string
+	commands   map[string]*Command
+	started    time.Time
+
+	readOnly   atomic.Bool
+	nextID     atomic.Int64
+	totalConns atomic.Uint64
+	totalCmds  atomic.Uint64
+	rejected   atomic.Uint64
+	mu         sync.Mutex
+	listeners  []net.Listener
+	conns      map[*Conn]struct{}
+	wg         sync.WaitGroup
+	closed     atomic.Bool
+}
+
+// New creates a server with the built-in command table.
+func New(cfg Config) *Server {
+	s := &Server{
+		store:      cfg.Store,
+		router:     cfg.Router,
+		obs:        cfg.Observer,
+		log:        cfg.Logger,
+		maxClients: cfg.MaxClients,
+		nodeID:     cfg.NodeID,
+		infoExtra:  cfg.InfoExtra,
+		commands:   map[string]*Command{},
+		conns:      map[*Conn]struct{}{},
+		started:    time.Now(),
+	}
+	if s.obs == nil {
+		s.obs = nopObserver{}
+	}
+	if s.log == nil {
+		s.log = slog.New(slog.DiscardHandler)
+	}
+	registerBuiltins(s)
+	return s
+}
+
+// Store returns the server's keyspace.
+func (s *Server) Store() *store.Store { return s.store }
+
+// SetRouter installs or replaces the key router.
+func (s *Server) SetRouter(r Router) { s.router = r }
+
+// SetReadOnly makes the server reject write commands (replica mode).
+func (s *Server) SetReadOnly(ro bool) { s.readOnly.Store(ro) }
+
+// ReadOnly reports whether writes are rejected.
+func (s *Server) ReadOnly() bool { return s.readOnly.Load() }
+
+// Serve accepts connections on l until Close is called.
+func (s *Server) Serve(l net.Listener) error {
+	s.mu.Lock()
+	if s.closed.Load() {
+		s.mu.Unlock()
+		_ = l.Close()
+		return net.ErrClosed
+	}
+	s.listeners = append(s.listeners, l)
+	s.mu.Unlock()
+	var delay time.Duration
+	for {
+		nc, err := l.Accept()
+		if err != nil {
+			if s.closed.Load() || errors.Is(err, net.ErrClosed) {
+				return nil
+			}
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() {
+				delay = min(max(delay*2, 5*time.Millisecond), time.Second)
+				time.Sleep(delay)
+				continue
+			}
+			return err
+		}
+		delay = 0
+		s.handle(nc)
+	}
+}
+
+// ListenAndServe listens on addr and serves.
+func (s *Server) ListenAndServe(addr string) error {
+	l, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	return s.Serve(l)
+}
+
+func (s *Server) handle(nc net.Conn) {
+	s.mu.Lock()
+	if s.maxClients > 0 && len(s.conns) >= s.maxClients {
+		s.mu.Unlock()
+		s.rejected.Add(1)
+		s.obs.Rejected()
+		_, _ = nc.Write([]byte("-ERR max number of clients reached\r\n"))
+		_ = nc.Close()
+		return
+	}
+	if tc, ok := nc.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+		_ = tc.SetKeepAlive(true)
+	}
+	c := newConn(s, nc)
+	s.conns[c] = struct{}{}
+	s.wg.Add(1)
+	s.mu.Unlock()
+	s.totalConns.Add(1)
+	s.obs.ConnOpened()
+	go func() {
+		defer s.wg.Done()
+		c.serve()
+		s.mu.Lock()
+		delete(s.conns, c)
+		s.mu.Unlock()
+		s.obs.ConnClosed()
+	}()
+}
+
+// Close stops listeners and closes every connection, then waits for
+// connection goroutines to exit or ctx to expire.
+func (s *Server) Close(ctx context.Context) error {
+	s.closed.Store(true)
+	s.mu.Lock()
+	for _, l := range s.listeners {
+		_ = l.Close()
+	}
+	for c := range s.conns {
+		c.close()
+	}
+	s.mu.Unlock()
+	done := make(chan struct{})
+	go func() { s.wg.Wait(); close(done) }()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// ClientCount returns the number of open client connections.
+func (s *Server) ClientCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.conns)
+}
+
+// Conn is one client connection.
+type Conn struct {
+	srv      *Server
+	nc       net.Conn
+	r        *resp.Reader
+	w        *resp.Writer
+	id       int64
+	name     string
+	created  time.Time
+	quit     bool
+	hijacked bool
+	lastCmd  string
+}
+
+func newConn(s *Server, nc net.Conn) *Conn {
+	return &Conn{
+		srv:     s,
+		nc:      nc,
+		r:       resp.NewReader(nc),
+		w:       resp.NewWriter(nc),
+		id:      s.nextID.Add(1),
+		created: time.Now(),
+	}
+}
+
+func (c *Conn) close() { _ = c.nc.Close() }
+
+// W is the reply writer of the connection.
+func (c *Conn) W() *resp.Writer { return c.w }
+
+// Server returns the connection's server.
+func (c *Conn) Server() *Server { return c.srv }
+
+// RemoteAddr is the client's address.
+func (c *Conn) RemoteAddr() net.Addr { return c.nc.RemoteAddr() }
+
+// Hijack takes the connection away from the request loop, which returns
+// once the current handler finishes. Replication uses it to turn a client
+// connection into a replication stream.
+func (c *Conn) Hijack() (net.Conn, *resp.Reader, *resp.Writer) {
+	c.hijacked = true
+	return c.nc, c.r, c.w
+}
+
+func (c *Conn) serve() {
+	defer func() {
+		if !c.hijacked {
+			c.close()
+		}
+	}()
+	for {
+		args, err := c.r.ReadCommand()
+		if err != nil {
+			if errors.Is(err, resp.ErrProtocol) {
+				c.w.Error("ERR Protocol error: " + strings.TrimPrefix(err.Error(), resp.ErrProtocol.Error()+": "))
+				_ = c.w.Flush()
+			}
+			return
+		}
+		if len(args) == 0 {
+			continue
+		}
+		c.srv.dispatch(c, args)
+		if c.hijacked {
+			return
+		}
+		if c.quit {
+			_ = c.w.Flush()
+			return
+		}
+		// Flush once per batch of pipelined requests.
+		if c.r.Buffered() == 0 {
+			if c.w.Flush() != nil {
+				return
+			}
+		}
+	}
+}
+
+// Command describes one command.
+type Command struct {
+	Name  string
+	Arity int // > 0: exact argument count (incl. name); < 0: at least -Arity
+	Write bool
+	// FirstKey, LastKey and Step locate key arguments, as in Redis' COMMAND
+	// output. FirstKey 0 means the command takes no keys. LastKey -1 means
+	// the last argument.
+	FirstKey, LastKey, Step int
+	Handler                 func(c *Conn, args [][]byte)
+}
+
+// Register adds a command to the table, replacing any with the same name.
+func (s *Server) Register(cmd *Command) {
+	s.commands[strings.ToLower(cmd.Name)] = cmd
+}
+
+func (s *Server) lookup(name []byte) *Command {
+	var buf [32]byte
+	if len(name) > len(buf) {
+		return nil
+	}
+	for i, ch := range name {
+		if 'A' <= ch && ch <= 'Z' {
+			ch += 'a' - 'A'
+		}
+		buf[i] = ch
+	}
+	return s.commands[string(buf[:len(name)])]
+}
+
+func (cmd *Command) keys(args [][]byte) [][]byte {
+	if cmd.FirstKey == 0 || len(args) <= cmd.FirstKey {
+		return nil
+	}
+	last := cmd.LastKey
+	if last < 0 {
+		last = len(args) + last
+	}
+	if last >= len(args) {
+		last = len(args) - 1
+	}
+	step := max(cmd.Step, 1)
+	var keys [][]byte
+	for i := cmd.FirstKey; i <= last; i += step {
+		keys = append(keys, args[i])
+	}
+	return keys
+}
+
+func (s *Server) dispatch(c *Conn, args [][]byte) {
+	s.totalCmds.Add(1)
+	cmd := s.lookup(args[0])
+	if cmd == nil {
+		c.w.Error(unknownCommand(args))
+		return
+	}
+	c.lastCmd = cmd.Name
+	if (cmd.Arity > 0 && len(args) != cmd.Arity) || (cmd.Arity < 0 && len(args) < -cmd.Arity) {
+		c.w.Error(fmt.Sprintf("ERR wrong number of arguments for '%s' command", cmd.Name))
+		return
+	}
+	if cmd.Write && s.readOnly.Load() {
+		c.w.Error("READONLY You can't write against a read only replica.")
+		return
+	}
+	if r := s.router; r != nil {
+		if keys := cmd.keys(args); len(keys) > 0 {
+			if !s.route(c, r, keys, cmd.Write) {
+				return
+			}
+		}
+	}
+	start := time.Now()
+	cmd.Handler(c, args)
+	s.obs.Command(cmd.Name, time.Since(start))
+}
+
+// route checks that every key is served here. It writes MOVED or CROSSSLOT
+// and returns false otherwise.
+func (s *Server) route(c *Conn, r Router, keys [][]byte, write bool) bool {
+	firstAddr, firstLocal := r.Locate(keys[0], write)
+	for _, k := range keys[1:] {
+		addr, local := r.Locate(k, write)
+		if local != firstLocal || addr != firstAddr {
+			c.w.Error("CROSSSLOT Keys in request don't hash to the same node (use {hash tags})")
+			return false
+		}
+	}
+	if firstLocal {
+		return true
+	}
+	if firstAddr == "" {
+		c.w.Error("CLUSTERDOWN The cluster has no node for this key")
+		return false
+	}
+	c.w.Error(fmt.Sprintf("MOVED %d %s", slotOf(keys[0]), firstAddr))
+	return false
+}
+
+func unknownCommand(args [][]byte) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "ERR unknown command '%s', with args beginning with: ", sanitize(args[0]))
+	for _, a := range args[1:min(len(args), 4)] {
+		fmt.Fprintf(&b, "'%s' ", sanitize(a))
+	}
+	return b.String()
+}
+
+// sanitize keeps error messages on one line and short.
+func sanitize(b []byte) string {
+	if len(b) > 128 {
+		b = b[:128]
+	}
+	return strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' {
+			return ' '
+		}
+		return r
+	}, string(b))
+}
