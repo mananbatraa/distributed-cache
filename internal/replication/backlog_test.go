@@ -60,9 +60,19 @@ func TestBacklogBounds(t *testing.T) {
 	if _, ok := b.since(-1); ok {
 		t.Fatal("negative offset must not be served")
 	}
-	b.reset()
+	b.resetTo(0)
 	if b.end != 0 || b.start() != 0 {
 		t.Fatalf("reset: end %d start %d", b.end, b.start())
+	}
+	// Joining a stream mid-way (after a full sync): history starts there,
+	// whatever position in the ring that maps to.
+	b.resetTo(103)
+	if _, ok := b.since(102); ok {
+		t.Fatal("bytes before the join point must not be served")
+	}
+	b.write([]byte("xyz"))
+	if got, ok := b.since(103); !ok || string(got) != "xyz" {
+		t.Fatalf("since(103) = %q, %v", got, ok)
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -28,7 +29,7 @@ type testNode struct {
 	addr string
 }
 
-func newTestNode(t *testing.T, cfg Config) *testNode {
+func newTestNode(t testing.TB, cfg Config) *testNode {
 	t.Helper()
 	if cfg.PingInterval == 0 {
 		cfg.PingInterval = 50 * time.Millisecond
@@ -84,7 +85,7 @@ func sameKeyspace(a, b *testNode) bool {
 	return true
 }
 
-func eventually(t *testing.T, timeout time.Duration, what string, cond func() bool) {
+func eventually(t testing.TB, timeout time.Duration, what string, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
@@ -256,28 +257,323 @@ func TestFullResyncWhenBacklogOverrun(t *testing.T) {
 }
 
 func TestPromotionStartsNewHistory(t *testing.T) {
-	primary := newTestNode(t, Config{})
-	replica := newTestNode(t, Config{})
-	primary.set(t, "a", "1")
+	// No heartbeats: every offset below is exact.
+	primary := newTestNode(t, Config{PingInterval: time.Hour})
+	replica := newTestNode(t, Config{PingInterval: time.Hour})
 	replica.repl.Follow(primary.addr)
 	eventually(t, 5*time.Second, "sync", func() bool { return replica.repl.Stats().LinkUp })
-	oldID := replica.repl.ReplID()
+	primary.set(t, "a", "1")
+	eventually(t, 5*time.Second, "stream", func() bool { return replica.repl.Offset() == primary.repl.Offset() })
+	oldID := primary.repl.ReplID()
+	if got := replica.repl.ReplID(); got != oldID {
+		t.Fatalf("replica in sync reports ID %s, want its primary's %s", got, oldID)
+	}
+	at := replica.repl.Offset()
 
 	replica.repl.BecomePrimary()
-	if replica.repl.ReplID() == oldID {
+	newID := replica.repl.ReplID()
+	if newID == oldID {
 		t.Fatal("promotion must rotate the replication ID")
 	}
-	if replica.repl.Offset() != 0 {
-		t.Fatalf("offset after promotion = %d, want 0", replica.repl.Offset())
+	if got := replica.repl.Offset(); got != at {
+		t.Fatalf("offset after promotion = %d, want it to carry on from %d", got, at)
 	}
 	if replica.srv.ReadOnly() {
 		t.Fatal("promoted node is still read-only")
 	}
-	// A replica asking the promoted node to continue the old history gets
-	// a full resync.
-	reply := rawPsync(t, replica.addr, primary.repl.ReplID(), primary.repl.Offset())
-	if !bytes.HasPrefix(reply, []byte("+FULLRESYNC "+replica.repl.ReplID())) {
-		t.Fatalf("PSYNC with a foreign ID: %q", reply)
+	// Move past the switch: old-ID offsets up here exist in the backlog, but
+	// they name different bytes than in the old primary's history.
+	replica.set(t, "b", "2")
+	end := replica.repl.Offset()
+
+	cases := []struct {
+		name string
+		id   string
+		off  int64
+		want string
+	}{
+		{"old ID at the switch", oldID, at, "+CONTINUE "},
+		{"old ID before the switch", oldID, 0, "+CONTINUE "},
+		{"old ID just past the switch", oldID, at + 1, "+FULLRESYNC "},
+		{"old ID at the current end", oldID, end, "+FULLRESYNC "},
+		{"new ID at the current end", newID, end, "+CONTINUE "},
+		{"new ID past the end", newID, end + 1, "+FULLRESYNC "},
+		{"unknown ID", newReplID(), at, "+FULLRESYNC "},
+		{"no ID", "?", -1, "+FULLRESYNC "},
+	}
+	for _, c := range cases {
+		if reply := rawPsync(t, replica.addr, c.id, c.off); !bytes.HasPrefix(reply, []byte(c.want+newID)) {
+			t.Errorf("%s: reply %q, want %s%s", c.name, reply, c.want, newID)
+		}
+	}
+	info := strings.Join(replica.repl.Info(), "\n")
+	for _, want := range []string{"master_replid:" + newID, "master_replid2:" + oldID, fmt.Sprintf("second_repl_offset:%d", at)} {
+		if !strings.Contains(info, want) {
+			t.Errorf("INFO lacks %q:\n%s", want, info)
+		}
+	}
+}
+
+// history returns the replication ID, the end offset and the backlog.
+func (n *testNode) history() (string, int64, []byte) {
+	n.repl.mu.Lock()
+	defer n.repl.mu.Unlock()
+	b, _ := n.repl.backlog.since(n.repl.backlog.start())
+	return n.repl.replID, n.repl.backlog.end, b
+}
+
+// sameHistory reports whether both nodes are at the same point of the same
+// stream, and the shorter backlog is a suffix of the longer.
+func sameHistory(a, b *testNode) bool {
+	ida, enda, ba := a.history()
+	idb, endb, bb := b.history()
+	return ida == idb && enda == endb && (bytes.HasSuffix(ba, bb) || bytes.HasSuffix(bb, ba))
+}
+
+// TestReplicasContinueFromPromotedReplica fails over twice. Each time the
+// remaining replica is behind the promoted one, and must catch up from its
+// backlog, never with a second full sync.
+func TestReplicasContinueFromPromotedReplica(t *testing.T) {
+	primary := newTestNode(t, Config{})
+	r1, r2, r3 := newTestNode(t, Config{}), newTestNode(t, Config{}), newTestNode(t, Config{})
+	for i := range 200 {
+		primary.set(t, fmt.Sprintf("k%d", i), "initial")
+	}
+	for _, r := range []*testNode{r1, r2, r3} {
+		r.repl.Follow(primary.addr)
+	}
+	eventually(t, 5*time.Second, "initial sync", func() bool {
+		return sameHistory(primary, r1) && sameHistory(primary, r2) && sameHistory(primary, r3) && sameKeyspace(primary, r3)
+	})
+
+	// failOver makes next the primary while the others lag behind it.
+	failOver := func(old, next *testNode, others ...*testNode) {
+		t.Helper()
+		for _, o := range others {
+			o.repl.BecomeReplica("")
+		}
+		_, err := old.st.Set("ttl", []byte("crlf\r\n"), store.SetOptions{ExpireAt: time.Now().Add(time.Hour).UnixMilli()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		old.st.Delete("k7")
+		old.set(t, "last", old.addr)
+		eventually(t, 5*time.Second, "successor catches up", func() bool { return sameHistory(old, next) && sameKeyspace(old, next) })
+		old.repl.Close()
+		next.repl.BecomePrimary()
+		// Written before any other replica reconnects.
+		next.set(t, "first", next.addr)
+		for _, o := range others {
+			o.repl.BecomeReplica(next.addr)
+		}
+		next.set(t, "second", next.addr)
+		eventually(t, 5*time.Second, "others continue", func() bool {
+			for _, o := range others {
+				if !sameHistory(next, o) || !sameKeyspace(next, o) {
+					return false
+				}
+			}
+			return true
+		})
+	}
+	failOver(primary, r1, r2, r3)
+	failOver(r1, r2, r3)
+	if st := r3.repl.Stats(); st.FullSyncs != 1 || st.PartialSyncs != 2 {
+		t.Fatalf("r3 after two failovers: %+v, want 1 full and 2 partial syncs", st)
+	}
+	if st := r1.repl.Stats(); st.ServedFull != 0 || st.ServedPartial != 2 {
+		t.Fatalf("r1 as primary: %+v, want only partial syncs served", st)
+	}
+}
+
+// A replica that got further than the promoted one holds writes the new
+// history never had; continuing would leave them in place for good.
+func TestReplicaAheadOfPromotedOneFullSyncs(t *testing.T) {
+	primary := newTestNode(t, Config{})
+	behind, ahead := newTestNode(t, Config{}), newTestNode(t, Config{})
+	behind.repl.Follow(primary.addr)
+	ahead.repl.Follow(primary.addr)
+	primary.set(t, "a", "1")
+	eventually(t, 5*time.Second, "sync", func() bool { return sameHistory(primary, behind) && sameHistory(primary, ahead) })
+	behind.repl.BecomeReplica("")
+	primary.set(t, "lost", "write")
+	eventually(t, 5*time.Second, "ahead", func() bool { return ahead.st.Exists("lost") == 1 })
+	primary.repl.Close()
+
+	behind.repl.BecomePrimary()
+	for i := range 50 { // the new history grows past ahead's offset
+		behind.set(t, fmt.Sprintf("n%d", i), "v")
+	}
+	ahead.repl.BecomeReplica(behind.addr)
+	eventually(t, 5*time.Second, "resync", func() bool { return sameHistory(behind, ahead) && sameKeyspace(behind, ahead) })
+	if ahead.st.Exists("lost") != 0 {
+		t.Fatal("a write missing from the new history survived")
+	}
+	if st := ahead.repl.Stats(); st.FullSyncs != 2 {
+		t.Fatalf("stats %+v, want a second full sync", st)
+	}
+}
+
+func TestPromotionWithoutCompletedSyncVouchesForNothing(t *testing.T) {
+	n := newTestNode(t, Config{})
+	n.repl.BecomeReplica("")
+	if id, off := n.repl.Position(); id != "" || off != 0 {
+		t.Fatalf("position of a replica that never synced: %q %d", id, off)
+	}
+	// A primary that starts a full sync and dies half way through it.
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	id := newReplID()
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			_, _ = fmt.Fprintf(c, "+FULLRESYNC %s 500\r\n*3\r\n$3\r\nSET\r\n$4\r\nhalf\r\n$1\r\nv\r\n", id)
+			_, _ = c.Read(make([]byte, 256))
+			_ = c.(*net.TCPConn).CloseWrite()
+		}
+	}()
+	n.repl.BecomeReplica(l.Addr().String())
+	eventually(t, 5*time.Second, "half a snapshot", func() bool { return n.st.Exists("half") == 1 })
+	n.repl.BecomePrimary()
+	if reply := rawPsync(t, n.addr, id, 500); !bytes.HasPrefix(reply, []byte("+FULLRESYNC "+n.repl.ReplID())) {
+		t.Fatalf("PSYNC to a node with half a snapshot: %q", reply)
+	}
+	if info := strings.Join(n.repl.Info(), "\n"); !strings.Contains(info, "second_repl_offset:-1") {
+		t.Fatalf("INFO claims a second history:\n%s", info)
+	}
+}
+
+func TestDemotedPrimaryFullSyncs(t *testing.T) {
+	old, next := newTestNode(t, Config{}), newTestNode(t, Config{})
+	next.repl.Follow(old.addr)
+	old.set(t, "a", "1")
+	eventually(t, 5*time.Second, "sync", func() bool { return sameHistory(old, next) })
+	next.repl.BecomePrimary()
+	old.set(t, "split", "brain")
+	old.repl.BecomeReplica(next.addr)
+	eventually(t, 5*time.Second, "old primary resyncs", func() bool { return sameHistory(old, next) && sameKeyspace(old, next) })
+	if old.st.Exists("split") != 0 || old.repl.Stats().FullSyncs != 1 {
+		t.Fatalf("diverged write kept, stats %+v", old.repl.Stats())
+	}
+}
+
+// TestFailoverUnderConcurrentWrites promotes a replica while clients write to
+// it and its sibling reconnects: no write around the switch may be missing
+// from the backlog the sibling continues from.
+func TestFailoverUnderConcurrentWrites(t *testing.T) {
+	primary := newTestNode(t, Config{BacklogSize: 32 << 20})
+	next, sibling := newTestNode(t, Config{BacklogSize: 32 << 20}), newTestNode(t, Config{})
+	next.repl.Follow(primary.addr)
+	sibling.repl.Follow(primary.addr)
+	primary.set(t, "a", "1")
+	eventually(t, 5*time.Second, "sync", func() bool { return sameHistory(primary, next) && sameHistory(primary, sibling) })
+	sibling.repl.BecomeReplica("")
+	next.repl.BecomeReplica("") // same offset or further than sibling
+	primary.repl.Close()
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for w := range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; ; i++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if next.srv.ReadOnly() { // what the server checks per command
+					continue
+				}
+				_, _ = next.st.Set(fmt.Sprintf("w%d:%d", w, i%500), []byte(strconv.Itoa(i)), store.SetOptions{})
+			}
+		}()
+	}
+	next.repl.BecomePrimary()
+	sibling.repl.BecomeReplica(next.addr)
+	eventually(t, 5*time.Second, "sibling continues", func() bool { return sibling.repl.Stats().LinkUp })
+	time.Sleep(50 * time.Millisecond)
+	close(stop)
+	wg.Wait()
+	eventually(t, 10*time.Second, "equal", func() bool { return sameHistory(next, sibling) && sameKeyspace(next, sibling) })
+	if st := sibling.repl.Stats(); st.FullSyncs != 1 || st.PartialSyncs != 1 {
+		t.Fatalf("sibling %+v, want to have continued", st)
+	}
+}
+
+func TestQuiesceStopsHeartbeatsUntilRoleChange(t *testing.T) {
+	primary, replica := newTestNode(t, Config{PingInterval: 10 * time.Millisecond}), newTestNode(t, Config{})
+	replica.repl.Follow(primary.addr)
+	eventually(t, 5*time.Second, "heartbeats", func() bool { return replica.repl.Stats().LinkUp && primary.repl.Offset() > 0 })
+	primary.repl.Quiesce()
+	primary.repl.BecomePrimary() // already primary: not a role change
+	time.Sleep(20 * time.Millisecond)
+	at := primary.repl.Offset()
+	time.Sleep(100 * time.Millisecond)
+	if got := primary.repl.Offset(); got != at {
+		t.Fatalf("offset moved from %d to %d while quiesced", at, got)
+	}
+}
+
+// BenchmarkResyncAfterFailover measures how long a replica takes to be in
+// sync with a newly promoted primary holding 200k keys: by continuing the
+// old history, and with the full sync that was needed before.
+func BenchmarkResyncAfterFailover(b *testing.B) {
+	keys := 200_000
+	if testing.Short() { // CI only checks that it runs
+		keys = 2_000
+	}
+	val := bytes.Repeat([]byte("v"), 100)
+	for _, mode := range []string{"continue", "fullsync"} {
+		b.Run(mode, func(b *testing.B) {
+			primary, next, sibling := newTestNode(b, Config{}), newTestNode(b, Config{}), newTestNode(b, Config{})
+			for i := range keys {
+				if _, err := primary.st.Set("key:"+strconv.Itoa(i), val, store.SetOptions{}); err != nil {
+					b.Fatal(err)
+				}
+			}
+			next.repl.Follow(primary.addr)
+			sibling.repl.Follow(primary.addr)
+			eventually(b, 30*time.Second, "sync", func() bool { return sameHistory(primary, next) && sameHistory(primary, sibling) })
+			sibling.repl.BecomeReplica("")
+			next.repl.BecomeReplica("")
+			primary.repl.Close()
+			next.repl.BecomePrimary()
+			for i := range 1000 { // written before the sibling reconnects
+				if _, err := next.st.Set("key:"+strconv.Itoa(i), val, store.SetOptions{}); err != nil {
+					b.Fatal(err)
+				}
+			}
+			id, at := sibling.repl.Position()
+			var sent int64
+			for b.Loop() {
+				b.StopTimer()
+				sibling.repl.BecomeReplica("")
+				eventually(b, 5*time.Second, "disconnect", func() bool { return len(next.repl.Replicas()) == 0 })
+				sibling.repl.mu.Lock()
+				sibling.repl.replID, sibling.repl.inHistory = id, mode == "continue"
+				sibling.repl.backlog.resetTo(at)
+				sibling.repl.mu.Unlock()
+				b.StartTimer()
+				sibling.repl.BecomeReplica(next.addr)
+				for !sibling.repl.linkUp.Load() || sibling.repl.Offset() < next.repl.Offset() {
+					time.Sleep(20 * time.Microsecond)
+				}
+				b.StopTimer()
+				if reps := next.repl.Replicas(); len(reps) == 1 {
+					sent += reps[0].SentBytes
+				}
+				b.StartTimer()
+			}
+			b.ReportMetric(float64(sent)/float64(b.N), "sent-B/op")
+		})
 	}
 }
 
@@ -353,6 +649,50 @@ func TestSlowReplicaIsDisconnectedAtOutputLimit(t *testing.T) {
 		}
 		primary.set(t, "k"+strconv.Itoa(i%64), val)
 	}
+}
+
+// The sender can already be blocked in a write to the stalled replica when the
+// limit is hit; the disconnect must not wait for that write to time out.
+func TestOutputLimitDisconnectsWhileSenderIsBlocked(t *testing.T) {
+	primary := newTestNode(t, Config{OutputLimit: 64 << 10})
+	nc, err := net.Dial("tcp", primary.addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	_, _ = fmt.Fprintf(nc, "PSYNC ? -1\r\n")
+	eventually(t, 5*time.Second, "full sync sent", func() bool {
+		reps := primary.repl.Replicas()
+		return len(reps) == 1 && reps[0].Synced
+	})
+	var s *stream
+	primary.repl.mu.Lock()
+	for s = range primary.repl.streams {
+	}
+	primary.repl.mu.Unlock()
+	pending := func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return len(s.buf) > 0
+	}
+	// One value at a time, until the sender stops picking them up.
+	val := string(bytes.Repeat([]byte("x"), 32<<10))
+	blocked := false
+	for i := 0; i < 10_000 && !blocked; i++ {
+		primary.set(t, "k", val)
+		since := time.Now()
+		for pending() && !blocked {
+			time.Sleep(100 * time.Microsecond)
+			blocked = time.Since(since) > 500*time.Millisecond
+		}
+	}
+	if !blocked {
+		t.Fatal("the sender never blocked")
+	}
+	for range 4 {
+		primary.set(t, "k", val)
+	}
+	eventually(t, 2*time.Second, "disconnect", func() bool { return len(primary.repl.Replicas()) == 0 })
 }
 
 func TestReplicaRejectsChainedPsync(t *testing.T) {

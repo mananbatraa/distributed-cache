@@ -68,6 +68,6 @@ func (b *backlog) since(off int64) ([]byte, bool) {
 	return out, true
 }
 
-// reset forgets all history and restarts offsets at zero, used when the
-// replication ID changes.
-func (b *backlog) reset() { b.end, b.n = 0, 0 }
+// resetTo forgets all history and continues counting at off, where a full
+// sync joins the stream (0 for a history of our own).
+func (b *backlog) resetTo(off int64) { b.end, b.n = off, 0 }
