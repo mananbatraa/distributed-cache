@@ -40,7 +40,7 @@ jobs:
           go test ./internal/resp -run '^$' -fuzz '^FuzzCommandArrayMatchesReadValue$' -fuzztime 20s
           go test ./internal/glob -run '^$' -fuzz FuzzMatch -fuzztime 20s
       - name: Go benchmarks (smoke)
-        run: go test ./internal/... -run '^$' -bench . -benchtime 200x
+        run: go test -short ./internal/... -run '^$' -bench . -benchtime 200x
 
   compose:
     runs-on: ubuntu-latest

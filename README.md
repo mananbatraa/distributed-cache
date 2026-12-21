@@ -18,8 +18,9 @@ unchanged, and that scales out over a cluster of nodes:
   `ClusterClient`, `redis-cli -c`, `redis-benchmark --cluster`).
 - **Primary-replica replication**: full sync spliced onto a live change stream
   without pausing writes, replica lag tracking, read scaling with `READONLY`.
-- **Automatic failover**: gossip-based failure detection, replica promotion with
-  epochs, and a returning old primary demotes itself and resyncs.
+- **Automatic failover**: gossip-based failure detection, promotion of the most
+  up-to-date replica with epochs, the other replicas continue from it without a
+  full sync, and a returning old primary demotes itself and resyncs.
 - **Cluster membership and rebalancing**: heartbeat gossip; when nodes join or
   leave, keys move to their new owner, and a node that shuts down hands off its
   keys (or its shard, if it has a replica) first.
@@ -195,10 +196,27 @@ the ID and offset it reached; after a link drop it sends
 `PSYNC <replid> <offset>`, and if that offset is still in the ring the
 primary replies `+CONTINUE` and sends only the missing bytes. Heartbeat PINGs
 travel through the backlog, so offsets on both sides advance identically and
-lag is reported in bytes of stream (`master_repl_offset - ack`). A promoted
-replica starts a new replication ID, so nobody can continue a history its
-data no longer matches; they full-sync instead. As in Redis, a backlog
-overrun or an unknown ID falls back to a full sync.
+lag is reported in bytes of stream (`master_repl_offset - ack`). As in Redis, a
+backlog overrun or an unknown ID falls back to a full sync.
+
+**Failover without a full resync (Redis' `replid2`).** Losing a primary used to
+make every other replica of the shard copy the whole keyspace from the promoted
+one, right when that node takes over the traffic. Now a replica writes the
+stream it applies into its own backlog, under the primary's replication ID. When
+promoted it starts a new ID, because its data diverges from there, but keeps the
+old one as a second ID that is valid up to the offset it had reached. The other
+replicas ask to continue the old history, receive only the bytes they miss, and
+learn the new ID from `+CONTINUE <new id>`. A replica that is *ahead* of the
+promoted one holds writes the new history never had, so it is refused and
+full-syncs. With 200k keys of 100 bytes and 1,000 writes during the switch, on
+loopback:
+
+| After a failover | Time to be in sync | Bytes sent per replica |
+|---|---:|---:|
+| full sync (before) | 273 ms | 27.4 MB |
+| continue from the promoted replica | 2.4 ms | 134 KB |
+
+(`go test ./internal/replication -run '^$' -bench ResyncAfterFailover`)
 
 **Approximated LRU.** Each of 64 lock shards keeps an exact LRU list; when
 memory is over the limit, the evictor samples the LRU tails of 5 random
@@ -219,8 +237,13 @@ graceful shutdown gossips `left` to every peer at once.
 
 **Failover with epochs.** Members are grouped into shards; the shard's primary
 is the alive primary with the highest epoch. If a shard has no primary for
-1 s, its lowest-ID replica promotes itself with `epoch = max seen + 1` (at once
-if the primary left gracefully). A recovered old primary sees the higher
+1 s, a replica promotes itself with `epoch = max seen + 1` (at once
+if the primary left gracefully). Replicas gossip their replication ID and
+offset, and compare them directly with each other before anyone promotes: the
+one furthest in the lost primary's history wins (ties go to the lowest ID), which
+loses the fewest acknowledged writes and lets the others continue from it. A
+primary that leaves gracefully stops its heartbeats first, so the offsets being
+compared stand still. A recovered old primary sees the higher
 epoch, demotes itself, flushes and resyncs from the new primary.
 
 **Rebalancing with NX restores.** After every view change (and every 10 s as
@@ -262,9 +285,8 @@ retried `INCR`s are at-least-once.
 - During rebalancing a key deleted on its new owner can be resurrected by an
   in-flight migration of the old value, and multi-key `MSETNX` is not atomic
   across lock shards.
-- Partial resync only works against the same primary: after a failover
-  the other replicas full-sync from the new primary (Redis keeps a second
-  replication ID, `replid2`, to avoid that; dcache does not yet).
+- A primary that comes back as a replica always starts with a full sync, even
+  if it wrote nothing after the failover.
 
 ## Configuration
 
@@ -396,7 +418,9 @@ concurrent writes, with TTLs and evictions; cluster tests run go-redis'
 `ClusterClient` against 3 nodes, add a node and check that keys migrate with
 their TTLs and none are lost, shut a node down and check its keys are handed
 off, and kill a primary to check its replica takes over with the data and the
-old primary rejoins as a replica.
+old primary rejoins as a replica. With three replicas, a crash must promote the
+one that has the last writes and the others must follow it without a second full
+sync, also when the replica is promoted while clients are writing.
 
 ## Project status
 

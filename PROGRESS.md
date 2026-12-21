@@ -71,10 +71,25 @@ Test status: 120 top-level Go tests + 3 fuzz targets passing with -race (`go tes
 golangci-lint v2.16 clean, Go benchmarks smoke-run OK. Compose cluster verified by hand with the new image
 (bench + Grafana + two primary kills under load).
 
+## Improvement run (Dec 21, 1:20 PM Phoenix): failover without a full resync
+
+Done:
+- replid2: replicas adopt the primary's replication ID and keep a backlog of the stream they apply; a promoted
+  replica keeps the old ID as a second one, valid up to its switch offset, so its siblings partial-resync.
+  INFO shows master_replid, master_replid2 and second_repl_offset on both roles.
+- Successor choice: replicas gossip (replid, offset), exchange digests directly before promoting, and the
+  furthest one in the lost primary's history wins (was: lowest ID). `Membership.Successor`.
+- Graceful leave stops the primary's heartbeats first (`Manager.Quiesce`), so offsets stand still.
+- Fixed: a replica over the output limit was only dropped at the 10 s write deadline if the sender was already
+  blocked writing to it (and never, during a full sync). It is now disconnected at once.
+- BenchmarkResyncAfterFailover (200k keys): 273 ms / 27.4 MB -> 2.4 ms / 134 KB per replica.
+
+Test status: 130 top-level Go tests + 3 fuzz targets passing with -race, golangci-lint v2.16 clean.
+
 ## Next steps
 
-1. replid2: let replicas of a failed primary partial-resync from the promoted replica (needs the replica to
-   keep its own backlog of the stream it applied); today they full-sync after a failover.
+1. Let a demoted primary continue too, when it wrote nothing past the switch offset (Redis does). Needs proof
+   that no write was in flight at demotion; see the comment in `Manager.setRole`.
 2. Failover detection time dominates the dip in the dashboard (fail timeout 3s): consider a faster
    suspicion path (a primary's replica losing its link + peers agreeing) to cut it.
 3. Tail latency under pipelining is still a few x Redis: try GOGC / GOMEMLIMIT tuning and sampling the
