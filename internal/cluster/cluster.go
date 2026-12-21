@@ -33,6 +33,12 @@ type Config struct {
 	// OnRole is called whenever this node's role or its shard's primary
 	// address changes (replication follows it).
 	OnRole func(role Role, primaryAddr string)
+	// ReplPosition reports this node's replication ID and offset, which is
+	// gossiped so the most up-to-date replica wins a failover. Optional.
+	ReplPosition func() (id string, offset int64)
+	// OnHandover is called when this node, a primary with replicas, is about
+	// to leave and hand its shard to one of them. Optional.
+	OnHandover func()
 	// OnView is called after every layout change (metrics).
 	OnView func(*View)
 }
@@ -180,7 +186,7 @@ func (c *Cluster) Run(ctx context.Context) {
 				c.refresh()
 			}
 			c.gossipRound(ctx)
-			c.checkFailover()
+			c.checkFailover(ctx)
 		}
 	}
 }
@@ -226,8 +232,18 @@ func (c *Cluster) gossipRound(ctx context.Context) {
 	wg.Wait()
 }
 
+// digest is what we gossip: the member table with our current replication
+// position.
+func (c *Cluster) digest() []Member {
+	if c.cfg.ReplPosition != nil {
+		id, off := c.cfg.ReplPosition()
+		c.members.UpdateSelf(func(m *Member) { m.ReplID, m.ReplOffset = id, off })
+	}
+	return c.members.Digest()
+}
+
 func (c *Cluster) gossipWith(ctx context.Context, addr string) error {
-	payload, err := json.Marshal(c.members.Digest())
+	payload, err := json.Marshal(c.digest())
 	if err != nil {
 		return err
 	}
@@ -303,7 +319,7 @@ func (c *Cluster) notifyRole(v *View) {
 
 // checkFailover promotes this replica if its shard lost its primary, and
 // demotes this primary if another primary of the shard has a newer epoch.
-func (c *Cluster) checkFailover() {
+func (c *Cluster) checkFailover(ctx context.Context) {
 	if c.leaving.Load() {
 		return
 	}
@@ -318,9 +334,12 @@ func (c *Cluster) checkFailover() {
 			c.refresh()
 		}
 	case Replica:
-		if !c.shouldPromote(v, hasPrimary) {
+		if !c.failoverDue(v, hasPrimary) || !c.isSuccessor(ctx, v) {
 			return
 		}
+		c.mu.Lock()
+		c.missingSince = time.Time{}
+		c.mu.Unlock()
 		epoch := c.members.MaxEpoch(self.Shard) + 1
 		c.log.Warn("primary lost: promoting self", "shard", self.Shard, "epoch", epoch)
 		c.members.UpdateSelf(func(m *Member) { m.Role = Primary; m.Epoch = epoch })
@@ -329,7 +348,9 @@ func (c *Cluster) checkFailover() {
 	}
 }
 
-func (c *Cluster) shouldPromote(v *View, hasPrimary bool) bool {
+// failoverDue reports whether this replica's shard has been without a primary
+// for long enough.
+func (c *Cluster) failoverDue(v *View, hasPrimary bool) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if hasPrimary {
@@ -343,17 +364,33 @@ func (c *Cluster) shouldPromote(v *View, hasPrimary bool) bool {
 	if c.missingSince.IsZero() {
 		c.missingSince = time.Now()
 	}
-	if time.Since(c.missingSince) < c.cfg.FailoverDelay && !c.primaryLeft(v.Self.Shard) {
-		return false
-	}
-	// The lowest-ID alive replica of the shard takes over.
+	return time.Since(c.missingSince) >= c.cfg.FailoverDelay || c.primaryLeft(v.Self.Shard)
+}
+
+// isSuccessor reports whether this replica is the one to take over. Gossiped
+// offsets may be a few rounds old, so it first exchanges digests with the
+// shard's other replicas directly; without the primary their offsets no
+// longer move, and all of them reach the same answer.
+func (c *Cluster) isSuccessor(ctx context.Context, v *View) bool {
+	var wg sync.WaitGroup
 	for _, r := range v.Replicas[v.Self.Shard] {
-		if r.ID < v.Self.ID {
-			return false
+		if r.ID == v.Self.ID {
+			continue
 		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := c.gossipWith(ctx, r.Addr); err != nil {
+				c.log.Debug("could not compare offsets", "peer", r.Addr, "err", err)
+			}
+		}()
 	}
-	c.missingSince = time.Time{}
-	return true
+	wg.Wait()
+	if _, ok := c.view.Load().Primaries[v.Self.Shard]; ok {
+		return false // another replica was faster, or the primary is back
+	}
+	s, ok := c.members.Successor(v.Self.Shard)
+	return ok && s.ID == v.Self.ID
 }
 
 // primaryLeft reports whether the shard's last primary left gracefully, in
@@ -374,6 +411,9 @@ func (c *Cluster) Leave(ctx context.Context) error {
 	v := c.view.Load()
 	hasReplica := len(v.Replicas[v.Self.Shard]) > 0
 	c.leaving.Store(true)
+	if v.Self.Role == Primary && hasReplica && c.cfg.OnHandover != nil {
+		c.cfg.OnHandover()
+	}
 	c.members.UpdateSelf(func(m *Member) { m.Left = true })
 	c.refresh()
 	// Tell everyone directly instead of waiting for gossip to spread.

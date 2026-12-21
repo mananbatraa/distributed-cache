@@ -31,7 +31,7 @@ func (c *Cluster) cmdGossip(conn *server.Conn, args [][]byte) {
 	if c.members.Merge(theirs) {
 		c.refresh()
 	}
-	out, _ := json.Marshal(c.members.Digest())
+	out, _ := json.Marshal(c.digest())
 	conn.W().Bulk(out)
 }
 

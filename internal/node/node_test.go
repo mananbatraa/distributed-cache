@@ -425,6 +425,107 @@ func TestFailoverPromotesReplicaAndOldPrimaryRejoinsAsReplica(t *testing.T) {
 	})
 }
 
+// startShard starts a one-shard cluster: primary p with replicas r1, r2, r3.
+func startShard(t *testing.T) (p *Node, replicas []*Node) {
+	t.Helper()
+	mk := func(id, role string, seeds ...string) *Node {
+		c := baseConfig(id)
+		c.Cluster, c.Shard, c.Role, c.Seeds = true, "s", role, seeds
+		return start(t, c)
+	}
+	p = mk("p", "primary")
+	for _, id := range []string{"r1", "r2", "r3"} {
+		replicas = append(replicas, mk(id, "replica", p.Addr()))
+	}
+	eventually(t, 10*time.Second, "replicas in sync", func() bool {
+		for _, r := range replicas {
+			if len(r.Cluster.View().Alive) != 4 || !r.Replication.Stats().LinkUp {
+				return false
+			}
+		}
+		return true
+	})
+	return p, replicas
+}
+
+func set(t *testing.T, n *Node, key, val string) {
+	t.Helper()
+	if _, err := n.Store.Set(key, []byte(val), store.SetOptions{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCrashPromotesMostUpToDateReplicaAndOthersContinue(t *testing.T) {
+	p, rs := startShard(t)
+	for i := range 300 {
+		set(t, p, fmt.Sprint("k", i), "v")
+	}
+	caughtUp := func(r *Node) bool { return r.Store.Len() == p.Store.Len() }
+	eventually(t, 5*time.Second, "all caught up", func() bool { return caughtUp(rs[0]) && caughtUp(rs[1]) && caughtUp(rs[2]) })
+	// r1 (which used to win by its ID) and r3 stop receiving; only r2 gets
+	// the last acknowledged writes.
+	rs[0].Replication.BecomeReplica("")
+	rs[2].Replication.BecomeReplica("")
+	for i := range 50 {
+		set(t, p, fmt.Sprint("late", i), "v")
+	}
+	eventually(t, 5*time.Second, "r2 caught up", func() bool { return caughtUp(rs[1]) })
+	p.Kill()
+
+	eventually(t, 15*time.Second, "r2 promoted, others following", func() bool {
+		for _, r := range rs {
+			if r.Cluster.View().Primaries["s"].ID != "r2" {
+				return false
+			}
+		}
+		return rs[0].Replication.Stats().LinkUp && rs[2].Replication.Stats().LinkUp
+	})
+	eventually(t, 5*time.Second, "no acknowledged write lost", func() bool {
+		return rs[0].Store.Len() == 350 && rs[1].Store.Len() == 350 && rs[2].Store.Len() == 350
+	})
+	for _, r := range []*Node{rs[0], rs[2]} {
+		if st := r.Replication.Stats(); st.FullSyncs != 1 || st.PartialSyncs != 1 {
+			t.Errorf("%s: %+v, want to continue without a full sync", r.Config.NodeID, st)
+		}
+		if n := r.Cluster.Stats().Failovers; n != 0 {
+			t.Errorf("%s promoted itself %d times", r.Config.NodeID, n)
+		}
+	}
+}
+
+func TestGracefulLeaveHandsOverWithoutFullSync(t *testing.T) {
+	p, rs := startShard(t)
+	for i := range 300 {
+		set(t, p, fmt.Sprint("k", i), "v")
+	}
+	eventually(t, 5*time.Second, "all caught up", func() bool {
+		return rs[0].Store.Len() == 300 && rs[1].Store.Len() == 300 && rs[2].Store.Len() == 300
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := p.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, 15*time.Second, "one primary, two replicas in sync", func() bool {
+		id := rs[0].Cluster.View().Primaries["s"].ID
+		up := 0
+		for _, r := range rs {
+			if r.Cluster.View().Primaries["s"].ID != id {
+				return false
+			}
+			if r.Replication.Stats().LinkUp {
+				up++
+			}
+		}
+		return id != "" && up == 2
+	})
+	for _, r := range rs {
+		if st := r.Replication.Stats(); st.FullSyncs != 1 || r.Store.Len() != 300 {
+			t.Errorf("%s: %d keys, %+v, want no second full sync", r.Config.NodeID, r.Store.Len(), st)
+		}
+	}
+}
+
 func TestMetricsEndpoint(t *testing.T) {
 	cfg := baseConfig("m")
 	cfg.MetricsAddr = "127.0.0.1:0"

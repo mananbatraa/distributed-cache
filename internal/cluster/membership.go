@@ -12,8 +12,8 @@
 // built from the shards that have an alive primary, so a key belongs to a
 // shard, and is served by that shard's primary (and, for reads on
 // READONLY connections, by its replicas). When a primary dies, its
-// lowest-ID alive replica promotes itself with a higher epoch; a returning
-// old primary sees the higher epoch and demotes itself to a replica.
+// most up-to-date alive replica (highest replication offset, then lowest ID)
+// promotes itself with a higher epoch; a returning old primary sees the higher epoch and demotes itself to a replica.
 package cluster
 
 import (
@@ -46,6 +46,10 @@ type Member struct {
 	Incarnation int64  `json:"inc"`
 	Heartbeat   uint64 `json:"hb"`
 	Left        bool   `json:"left,omitempty"`
+	// ReplID and ReplOffset are the member's position in the replication
+	// stream. They decide which replica takes over from a failed primary.
+	ReplID     string `json:"rid,omitempty"`
+	ReplOffset int64  `json:"roff,omitempty"`
 }
 
 // newer reports whether a describes a later state of the member than b.
@@ -234,6 +238,41 @@ func (m *Membership) Members() []MemberInfo {
 	}
 	slices.SortFunc(out, func(a, b MemberInfo) int { return cmp.Compare(a.ID, b.ID) })
 	return out
+}
+
+// Successor picks the alive replica of shard that should replace its lost
+// primary: the one that got furthest in that primary's replication stream, so
+// the fewest acknowledged writes are lost and the other replicas, being
+// behind it, can continue from it. Offsets of another history say nothing
+// about the lost primary's writes, so such replicas come last. Ties go to the
+// lowest ID.
+func (m *Membership) Successor(shard string) (Member, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var lost *memberState
+	for _, s := range m.members {
+		if s.Shard == shard && s.Role == Primary && s.status != Alive && (lost == nil || s.Epoch > lost.Epoch) {
+			lost = s
+		}
+	}
+	progress := func(r Member) int64 {
+		if lost == nil || lost.ReplID == "" || r.ReplID != lost.ReplID {
+			return -1
+		}
+		return r.ReplOffset
+	}
+	var best Member
+	found := false
+	for _, s := range m.members {
+		if s.Shard != shard || s.Role != Replica || s.status != Alive || s.Left {
+			continue
+		}
+		d := cmp.Compare(progress(s.Member), progress(best))
+		if !found || d > 0 || (d == 0 && s.ID < best.ID) {
+			best, found = s.Member, true
+		}
+	}
+	return best, found
 }
 
 // MaxEpoch is the highest epoch seen for shard.

@@ -104,6 +104,8 @@ func Start(cfg *config.Config, log *slog.Logger) (*Node, error) {
 			GossipInterval: cfg.GossipInterval,
 			FailTimeout:    cfg.FailTimeout,
 			Logger:         log,
+			ReplPosition:   n.Replication.Position,
+			OnHandover:     n.Replication.Quiesce,
 			OnRole: func(r cluster.Role, primaryAddr string) {
 				if r == cluster.Primary {
 					n.Replication.BecomePrimary()

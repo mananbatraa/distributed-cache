@@ -174,3 +174,43 @@ func TestUpdateSelfBumpsHeartbeatAndEpoch(t *testing.T) {
 		t.Fatal("self should be primary")
 	}
 }
+
+func TestSuccessorIsMostUpToDateReplica(t *testing.T) {
+	at := func(id string, role Role, epoch uint64, replID string, off int64) Member {
+		m := member(id, "s", role, epoch)
+		m.ReplID, m.ReplOffset = replID, off
+		return m
+	}
+	dead := func(id string, epoch uint64, replID string) Member { return at(id, Primary, epoch, replID, 0) }
+	cases := []struct {
+		name string
+		lost []Member // primaries that died
+		live []Member // replicas besides a
+		self Member
+		want string
+	}{
+		{"highest offset", []Member{dead("p", 1, "X")}, []Member{at("b", Replica, 0, "X", 90), at("c", Replica, 0, "X", 80)}, at("a", Replica, 0, "X", 70), "b"},
+		{"tie goes to the lowest ID", []Member{dead("p", 1, "X")}, []Member{at("b", Replica, 0, "X", 90)}, at("a", Replica, 0, "X", 90), "a"},
+		{"offsets of another history do not count", []Member{dead("p", 1, "X")}, []Member{at("b", Replica, 0, "old", 9000)}, at("a", Replica, 0, "X", 1), "a"},
+		{"a replica without a completed sync comes last", []Member{dead("p", 1, "X")}, []Member{at("b", Replica, 0, "X", 0)}, at("a", Replica, 0, "", 0), "b"},
+		{"the latest primary's history decides", []Member{dead("p", 1, "old"), dead("q", 2, "X")}, []Member{at("b", Replica, 0, "X", 5)}, at("a", Replica, 0, "old", 50), "b"},
+		{"unknown positions fall back to the lowest ID", []Member{dead("p", 1, "")}, []Member{at("b", Replica, 0, "", 0)}, at("a", Replica, 0, "", 0), "a"},
+		{"other shards are ignored", []Member{dead("p", 1, "X")}, []Member{{ID: "0", Shard: "t", Role: Replica, ReplID: "X", ReplOffset: 99, Heartbeat: 1}}, at("a", Replica, 0, "X", 1), "a"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			m, ft := newTable(c.self)
+			m.Merge(c.lost)
+			ft.advance(2 * time.Second)
+			m.Tick() // the primaries are dead now
+			m.Merge(c.live)
+			if got, ok := m.Successor("s"); !ok || got.ID != c.want {
+				t.Fatalf("successor %q, want %q", got.ID, c.want)
+			}
+		})
+	}
+	m, _ := newTable(member("p", "s", Primary, 0))
+	if s, ok := m.Successor("s"); ok {
+		t.Fatalf("shard without replicas has successor %q", s.ID)
+	}
+}
