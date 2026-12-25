@@ -258,6 +258,14 @@ answers `CLUSTERDOWN` until its first round of gossip is over, usually a
 millisecond after the start. Replication IDs begin with the time they were made, so if some replicas
 follow the old run and some the new one, the old one wins.
 
+**A shutdown loses nothing.** After SIGTERM a primary goes on until one of its replicas follows it (a replica that was
+restarted a moment ago has nothing yet), then takes no more writes, waits until that replica has every
+byte, and only then says goodbye. Without a replica, or if none gets there in half of the time that is left, it moves its
+keys to the other shards, and tries again when that fails. A replica leaves at once, unless its primary is gone
+and nobody else has the data; then it does the same as a primary. So a rolling restart may go on as soon as
+the restarted node is known to the cluster again. All of this takes milliseconds on a small cluster, but give
+the process its 30 s before it is killed: Docker allows 10 s by default, which `docker-compose.yml` changes.
+
 **Rebalancing with NX restores.** After every view change (and every 10 s as
 a safety net) a primary scans its keys and pipelines any key it no longer
 owns to the owner with `DCACHE.RESTORE key expire-at value`, which only sets
@@ -265,7 +273,9 @@ the key if the owner does not have it yet, so a value written on the new
 owner after the ring changed is never overwritten. The local copy is then
 deleted only if it was not modified in the meantime, and only if this node is
 still a primary: a deposed one may already have replaced its keys by a copy of
-the new primary's.
+the new primary's. A node only accepts keys that it serves, and keeps those that it serves by the
+time of the reply. Otherwise two nodes that disagree about the owner for a moment could send each other the same
+key, and both would delete it.
 
 A shard whose primary is gone stays on the ring as long as it has a replica to
 take over, and its keys answer `CLUSTERDOWN` until then. If they moved to other
