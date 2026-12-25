@@ -238,7 +238,8 @@ graceful shutdown gossips `left` to every peer at once.
 **Failover with epochs.** Members are grouped into shards; the shard's primary
 is the alive primary with the highest epoch. If a shard has no primary for
 1 s, a replica promotes itself with `epoch = max seen + 1` (at once
-if the primary left gracefully). Replicas gossip their replication ID and
+if the primary left gracefully), or `+ 2` if it has a complete copy, so that after
+a partition it wins against one that was promoted with nothing. Replicas gossip their replication ID and
 offset, and compare them directly with each other before anyone promotes: the
 one furthest in the lost primary's history wins (ties go to the lowest ID), which
 loses the fewest acknowledged writes and lets the others continue from it. A

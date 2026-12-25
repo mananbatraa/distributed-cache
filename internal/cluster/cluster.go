@@ -387,12 +387,24 @@ func (c *Cluster) checkFailover(ctx context.Context) {
 		c.mu.Lock()
 		c.missingSince = time.Time{}
 		c.mu.Unlock()
-		epoch := c.members.MaxEpoch(self.Shard) + 1
+		epoch := c.nextEpoch()
 		c.log.Warn("primary lost: promoting self", "shard", self.Shard, "epoch", epoch)
 		c.members.UpdateSelf(func(m *Member) { m.Role = Primary; m.Epoch = epoch })
 		c.failovers.Add(1)
 		c.refresh()
 	}
+}
+
+// nextEpoch is the epoch in which this replica takes over. One with a complete
+// copy skips an epoch. If a partition has another replica take over at the same
+// time, and that one has nothing, for example because it was the primary and has
+// restarted, the one with the data wins when they meet again.
+func (c *Cluster) nextEpoch() uint64 {
+	epoch := c.members.MaxEpoch(c.members.Self().Shard) + 1
+	if c.cfg.ReplPosition != nil && c.cfg.ReplPosition().ReplID != "" {
+		epoch++
+	}
+	return epoch
 }
 
 // failoverDue reports whether this replica's shard has been without a primary

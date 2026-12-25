@@ -100,11 +100,13 @@ Fixed:
   favour of the old value. The shard now stays on the ring and answers CLUSTERDOWN.
 - A replica that had just started, with nothing, could be chosen as the successor by its ID; it never promotes itself.
 - A restarted primary accepted writes before it knew that it has to step down. It now joins first (`Cluster.joined`).
+- With a partition between a restarted, empty primary and its replica, both took over in the same epoch, and the lower ID
+  won. The one with a complete copy now takes a higher epoch (`Cluster.nextEpoch`).
 - View changes are applied one at a time.
 
 Mixed versions: nodes without these changes ignore the new gossip fields. A cluster of both was not tested.
 
-Test status: 140 top-level Go tests + 3 fuzz targets passing with -race, golangci-lint clean.
+Test status: 141 top-level Go tests + 3 fuzz targets passing with -race, golangci-lint clean.
 
 ## Next steps
 

@@ -385,3 +385,39 @@ func TestPrimaryJoinsBeforeItServes(t *testing.T) {
 		c.peers.Close()
 	}
 }
+
+// Two replicas of a shard take over on the two sides of a partition. The one that
+// has a complete copy must be the primary afterwards, whatever their IDs are.
+func TestReplicaWithDataWinsAfterAPartition(t *testing.T) {
+	promote := func(id, replID string) Member {
+		st := store.New(store.Config{})
+		c, err := New(Config{
+			Self:          member(id, "s", Replica, 0),
+			FailoverDelay: time.Nanosecond,
+			ReplPosition:  func() Position { return Position{ReplID: replID} },
+		}, server.New(server.Config{Store: st}), st)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := member("p", "s", Primary, 4)
+		c.members.Merge([]Member{p})
+		c.refresh()
+		p.Role, p.Heartbeat, p.Left = Replica, p.Heartbeat+1, true
+		c.members.Merge([]Member{p})
+		c.refresh()
+		for range 2 { // the first time it only notes that the primary is missing
+			c.checkFailover(context.Background())
+			time.Sleep(time.Millisecond)
+		}
+		self := c.members.Self()
+		if self.Role != Primary {
+			t.Fatalf("%s has not taken over", id)
+		}
+		return self
+	}
+	m, _ := newTable(member("x", "other", Primary, 0))
+	m.Merge([]Member{promote("a", ""), promote("b", "X")})
+	if got := m.View(8).Primaries["s"].ID; got != "b" {
+		t.Errorf("the primary is %s, which has nothing", got)
+	}
+}
