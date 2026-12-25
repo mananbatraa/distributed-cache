@@ -50,6 +50,13 @@ type Member struct {
 	// stream. They decide which replica takes over from a failed primary.
 	ReplID     string `json:"rid,omitempty"`
 	ReplOffset int64  `json:"roff,omitempty"`
+	// ReplFrom and ReplEpoch name the primary from which a replica has its
+	// data, and the epoch in which that was the primary.
+	ReplFrom  string `json:"rfrom,omitempty"`
+	ReplEpoch uint64 `json:"repoch,omitempty"`
+	// Joining is set by a replica that has seen no primary since it started. It
+	// does not take over, so nobody should wait for that.
+	Joining bool `json:"joining,omitempty"`
 }
 
 // newer reports whether a describes a later state of the member than b.
@@ -241,11 +248,13 @@ func (m *Membership) Members() []MemberInfo {
 }
 
 // Successor picks the alive replica of shard that should replace its lost
-// primary: the one that got furthest in that primary's replication stream, so
-// the fewest acknowledged writes are lost and the other replicas, being
-// behind it, can continue from it. Offsets of another history say nothing
-// about the lost primary's writes, so such replicas come last. Ties go to the
-// lowest ID.
+// primary. Data from a later epoch wins, and data from before a restart of a
+// primary wins over data from after it, since a restarted primary begins with
+// nothing. Then comes the replica that got furthest in the lost primary's
+// replication stream, so the fewest acknowledged writes are lost and the other
+// replicas, being behind it, can continue from it. Offsets of another history
+// say nothing about the lost primary's writes, so such replicas come last. Ties
+// go to the lowest ID.
 func (m *Membership) Successor(shard string) (Member, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -267,12 +276,41 @@ func (m *Membership) Successor(shard string) (Member, bool) {
 		if s.Shard != shard || s.Role != Replica || s.status != Alive || s.Left {
 			continue
 		}
-		d := cmp.Compare(progress(s.Member), progress(best))
+		d := cmp.Or(
+			compareOrigin(s.Member, best),
+			cmp.Compare(progress(s.Member), progress(best)),
+			// If the lost primary is unknown, for example because it is back
+			// as a replica, the furthest one of any history will do.
+			cmp.Compare(s.ReplID, best.ReplID),
+			cmp.Compare(s.ReplOffset, best.ReplOffset),
+		)
 		if !found || d > 0 || (d == 0 && s.ID < best.ID) {
 			best, found = s.Member, true
 		}
 	}
 	return best, found
+}
+
+// compareOrigin orders replicas by where their data is from. The result is
+// positive if a should rather take over than b.
+func compareOrigin(a, b Member) int {
+	hasData := func(m Member) int { return min(len(m.ReplID), 1) }
+	stays := func(m Member) int {
+		if m.Joining {
+			return 0
+		}
+		return 1
+	}
+	if a.ReplFrom == "" && b.ReplFrom == "" {
+		return cmp.Or(cmp.Compare(hasData(a), hasData(b)), cmp.Compare(stays(a), stays(b)))
+	}
+	return cmp.Or(
+		cmp.Compare(hasData(a), hasData(b)),
+		cmp.Compare(stays(a), stays(b)),
+		cmp.Compare(a.ReplEpoch, b.ReplEpoch),
+		cmp.Compare(b.ReplFrom, a.ReplFrom), // as for primaries of the same epoch
+		cmp.Compare(b.ReplID, a.ReplID),     // which begins with the time it was made
+	)
 }
 
 // MaxEpoch is the highest epoch seen for shard.
@@ -286,7 +324,7 @@ func (m *Membership) MaxEpoch(shard string) uint64 {
 // alive members.
 type View struct {
 	Self      Member
-	Ring      *ring.Ring          // shard names that have an alive primary
+	Ring      *ring.Ring          // shard names that have an alive primary, or a replica to replace it
 	Primaries map[string]Member   // shard -> primary
 	Replicas  map[string][]Member // shard -> alive replicas, sorted by ID
 	Alive     []Member
@@ -329,6 +367,16 @@ func (m *Membership) View(vnodes int) *View {
 	for s := range v.Primaries {
 		shards = append(shards, s)
 	}
+	// A shard that waits for a replica to take over keeps its keys. If they
+	// went to other shards meanwhile, a write accepted there would later meet
+	// the older value on the new primary, and lose (see Cluster.rebalance).
+	// That holds for a replica without a complete copy, too: it may have some keys.
+	for s, replicas := range v.Replicas {
+		_, ok := v.Primaries[s]
+		if !ok && slices.ContainsFunc(replicas, func(m Member) bool { return !m.Joining }) {
+			shards = append(shards, s)
+		}
+	}
 	v.Ring = ring.New(vnodes, shards...)
 	return v
 }
@@ -338,6 +386,24 @@ func (v *View) PrimaryOf(key []byte) (Member, bool) {
 	shard := v.Ring.Owner(key)
 	p, ok := v.Primaries[shard]
 	return p, ok
+}
+
+// Superseded returns a replica whose data shows that self, whose own replication
+// ID is replID, should not be the primary of its shard any more: the data is from
+// a later epoch, or it came from self but from an earlier run of the process. In
+// the second case self was restarted so quickly that nobody declared it dead, and
+// has lost what the replica still has.
+func (v *View) Superseded(replID string) (Member, bool) {
+	for _, m := range v.Alive {
+		if m.Shard != v.Self.Shard || m.ID == v.Self.ID || m.Role != Replica || m.ReplID == "" {
+			continue
+		}
+		if m.ReplEpoch > v.Self.Epoch ||
+			m.ReplEpoch == v.Self.Epoch && m.ReplFrom == v.Self.ID && m.ReplID != replID {
+			return m, true
+		}
+	}
+	return Member{}, false
 }
 
 // IsPrimary reports whether self is the elected primary of its shard.
