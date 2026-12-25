@@ -12,6 +12,7 @@ x-node: &node
   image: dcache:local
   build: .
   restart: unless-stopped
+  stop_grace_period: 35s # a node hands over its data first, for up to 30 s
   environment: &env
     DCACHE_CLUSTER: "true"
     DCACHE_SEEDS: node1:6379,node2:6379,node3:6379

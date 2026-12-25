@@ -388,6 +388,12 @@ func (v *View) PrimaryOf(key []byte) (Member, bool) {
 	return p, ok
 }
 
+// Owns reports whether self serves key.
+func (v *View) Owns(key []byte) bool {
+	p, ok := v.PrimaryOf(key)
+	return ok && p.ID == v.Self.ID
+}
+
 // Superseded returns a replica whose data shows that self, whose own replication
 // ID is replID, should not be the primary of its shard any more: the data is from
 // a later epoch, or it came from self but from an earlier run of the process. In
