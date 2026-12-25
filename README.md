@@ -252,7 +252,9 @@ failover. Its replicas must not copy that emptiness. Each remembers whose histor
 its data is from (primary and epoch), refuses a full sync from the same primary
 in the same epoch under another replication ID, and gossips that origin. The
 restarted primary sees it and steps down, and the replica takes over as after a
-crash. Replication IDs begin with the time they were made, so if some replicas
+crash. So that no write is accepted only to be lost with that step, a node
+answers `CLUSTERDOWN` until its first round of gossip is over, usually a
+millisecond after the start. Replication IDs begin with the time they were made, so if some replicas
 follow the old run and some the new one, the old one wins.
 
 **Rebalancing with NX restores.** After every view change (and every 10 s as

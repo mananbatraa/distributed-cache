@@ -1,6 +1,7 @@
 package cluster
 
 import (
+	"context"
 	"slices"
 	"testing"
 	"time"
@@ -251,19 +252,24 @@ func TestSuccessorIsMostUpToDateReplica(t *testing.T) {
 // replica can take over, so that no other shard accepts writes for its keys.
 func TestShardWaitingForFailoverKeepsItsKeys(t *testing.T) {
 	for _, c := range []struct {
-		replID string
-		shards []string
-	}{{"X", []string{"a", "b"}}, {"", []string{"a"}}} {
+		replID  string
+		joining bool
+		shards  []string
+	}{
+		{"X", false, []string{"a", "b"}},
+		{"", false, []string{"a", "b"}}, // for example a primary that has stepped down
+		{"", true, []string{"a"}},       // never takes over
+	} {
 		m, ft := newTable(member("a", "a", Primary, 0))
 		m.Merge([]Member{member("p", "b", Primary, 0)})
 		ft.advance(2 * time.Second)
 		m.Tick() // p is dead
 		r := member("r", "b", Replica, 0)
-		r.ReplID = c.replID
+		r.ReplID, r.Joining = c.replID, c.joining
 		m.Merge([]Member{r})
 		v := m.View(8)
 		if got := v.Ring.Nodes(); !slices.Equal(got, c.shards) {
-			t.Errorf("replica with history %q: shards %v, want %v", c.replID, got, c.shards)
+			t.Errorf("replica with history %q, joining %v: shards %v, want %v", c.replID, c.joining, got, c.shards)
 		}
 		if _, ok := v.Primaries["b"]; ok {
 			t.Error("a dead primary is listed")
@@ -338,5 +344,44 @@ func TestJoiningIsGossiped(t *testing.T) {
 		if c.digest()[0].Joining {
 			t.Errorf("%s: still joining after it has seen a primary", role)
 		}
+	}
+}
+
+// A primary answers nothing until it has asked the others whether it was restarted
+// and has lost its data. If so, it steps down before it has accepted anything.
+func TestPrimaryJoinsBeforeItServes(t *testing.T) {
+	for _, restarted := range []bool{false, true} {
+		st := store.New(store.Config{})
+		c, err := New(Config{
+			Self:           member("a", "s", Primary, 0),
+			GossipInterval: time.Hour, // only the first round
+			ReplPosition:   func() Position { return Position{ReplID: "new"} },
+		}, server.New(server.Config{Store: st}), st)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if addr, ok := c.Locate([]byte("k"), true, false); ok || addr != "" {
+			t.Errorf("before it has joined: %q, %v", addr, ok)
+		}
+		if restarted {
+			r := member("r", "s", Replica, 0)
+			r.ReplID, r.ReplFrom = "old", "a"
+			c.members.Merge([]Member{r})
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			c.Run(ctx)
+		}()
+		for end := time.Now().Add(5 * time.Second); !c.joined.Load() && time.Now().Before(end); {
+			time.Sleep(time.Millisecond)
+		}
+		if _, ok := c.Locate([]byte("k"), true, false); ok == restarted {
+			t.Errorf("restarted %v: serves %v", restarted, ok)
+		}
+		cancel()
+		<-done
+		c.peers.Close()
 	}
 }

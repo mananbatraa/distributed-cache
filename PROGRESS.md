@@ -99,11 +99,12 @@ Fixed:
 - While a shard waited for its failover, other shards accepted writes for its keys, which the later NX restore dropped in
   favour of the old value. The shard now stays on the ring and answers CLUSTERDOWN.
 - A replica that had just started, with nothing, could be chosen as the successor by its ID; it never promotes itself.
+- A restarted primary accepted writes before it knew that it has to step down. It now joins first (`Cluster.joined`).
 - View changes are applied one at a time.
 
 Mixed versions: nodes without these changes ignore the new gossip fields. A cluster of both was not tested.
 
-Test status: 139 top-level Go tests + 3 fuzz targets passing with -race, golangci-lint clean.
+Test status: 140 top-level Go tests + 3 fuzz targets passing with -race, golangci-lint clean.
 
 ## Next steps
 

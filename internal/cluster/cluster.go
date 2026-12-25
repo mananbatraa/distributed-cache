@@ -89,6 +89,7 @@ type Cluster struct {
 	viewChanges   atomic.Uint64
 	failovers     atomic.Uint64
 	rebalances    atomic.Uint64
+	joined        atomic.Bool // has gossiped once, or tried to
 	leaving       atomic.Bool
 }
 
@@ -128,6 +129,7 @@ func New(cfg Config, srv *server.Server, st *store.Store) (*Cluster, error) {
 		cfg.Logger = slog.New(slog.DiscardHandler)
 	}
 	cfg.Self.Heartbeat = 1
+	cfg.Self.Joining = cfg.Self.Role == Replica
 	if cfg.Self.Incarnation == 0 {
 		cfg.Self.Incarnation = time.Now().UnixNano()
 	}
@@ -174,7 +176,9 @@ func (c *Cluster) Locate(key []byte, write, replicaOK bool) (string, bool) {
 		return "", false
 	}
 	if p.ID == v.Self.ID && !c.leaving.Load() {
-		return "", true
+		// A primary that was restarted may learn from the others that it has lost
+		// its data and has to step down. What it accepted before would be lost.
+		return "", c.joined.Load()
 	}
 	if !write && replicaOK && v.Self.Shard == shard && v.Self.Role == Replica {
 		return "", true
@@ -187,6 +191,8 @@ func (c *Cluster) Run(ctx context.Context) {
 	c.refresh()
 	go c.rebalanceLoop(ctx)
 	c.gossipRound(ctx) // join quickly
+	c.checkFailover(ctx)
+	c.joined.Store(true)
 	t := time.NewTicker(c.cfg.GossipInterval)
 	defer t.Stop()
 	for {

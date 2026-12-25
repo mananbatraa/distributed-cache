@@ -370,9 +370,10 @@ func (m *Membership) View(vnodes int) *View {
 	// A shard that waits for a replica to take over keeps its keys. If they
 	// went to other shards meanwhile, a write accepted there would later meet
 	// the older value on the new primary, and lose (see Cluster.rebalance).
+	// That holds for a replica without a complete copy, too: it may have some keys.
 	for s, replicas := range v.Replicas {
 		_, ok := v.Primaries[s]
-		if !ok && slices.ContainsFunc(replicas, func(m Member) bool { return m.ReplID != "" }) {
+		if !ok && slices.ContainsFunc(replicas, func(m Member) bool { return !m.Joining }) {
 			shards = append(shards, s)
 		}
 	}
