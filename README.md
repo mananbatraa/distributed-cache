@@ -232,7 +232,7 @@ rest.
 pushes its member table to two random peers, which merge by keeping the newer
 entry (`incarnation`, then heartbeat; the incarnation is the process start time,
 so a restarted node wins over its old self). A member silent for 3 s is dead
-and dropped from the ring; dead members are not gossiped, so they fade out. A
+(its shard leaves the ring if no replica can take over); dead members are not gossiped, so they fade out. A
 graceful shutdown gossips `left` to every peer at once.
 
 **Failover with epochs.** Members are grouped into shards; the shard's primary
@@ -246,12 +246,28 @@ primary that leaves gracefully stops its heartbeats first, so the offsets being
 compared stand still. A recovered old primary sees the higher
 epoch, demotes itself, flushes and resyncs from the new primary.
 
+**A primary that restarts faster than anybody notices.** It is back within the
+3 s, in its old role and epoch, with an empty store, so nothing looks like a
+failover. Its replicas must not copy that emptiness. Each remembers whose history
+its data is from (primary and epoch), refuses a full sync from the same primary
+in the same epoch under another replication ID, and gossips that origin. The
+restarted primary sees it and steps down, and the replica takes over as after a
+crash. Replication IDs begin with the time they were made, so if some replicas
+follow the old run and some the new one, the old one wins.
+
 **Rebalancing with NX restores.** After every view change (and every 10 s as
 a safety net) a primary scans its keys and pipelines any key it no longer
 owns to the owner with `DCACHE.RESTORE key expire-at value`, which only sets
 the key if the owner does not have it yet, so a value written on the new
 owner after the ring changed is never overwritten. The local copy is then
-deleted only if it was not modified in the meantime.
+deleted only if it was not modified in the meantime, and only if this node is
+still a primary: a deposed one may already have replaced its keys by a copy of
+the new primary's.
+
+A shard whose primary is gone stays on the ring as long as it has a replica to
+take over, and its keys answer `CLUSTERDOWN` until then. If they moved to other
+shards for these seconds, a write accepted there would come back to a promoted
+replica that still has the older value, and lose against it.
 
 **A cached clock on the request path.** The store needs the time on every
 command (TTL checks, LRU access stamps), and a CPU profile of the pipelined

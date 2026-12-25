@@ -4,6 +4,9 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/mananbatraa/distributed-cache/internal/server"
+	"github.com/mananbatraa/distributed-cache/internal/store"
 )
 
 type fakeTime struct{ t time.Time }
@@ -209,8 +212,131 @@ func TestSuccessorIsMostUpToDateReplica(t *testing.T) {
 			}
 		})
 	}
+
+	// The lost primary came back as a replica, so nobody can tell any more
+	// whose history it had. Its empty store must not decide.
+	from := func(m Member, epoch uint64) Member {
+		m.ReplFrom, m.ReplEpoch = "p", epoch
+		return m
+	}
+	joining := func(m Member) Member { m.Joining = true; return m }
+	for _, c := range []struct {
+		name string
+		live []Member
+		self Member
+		want string
+	}{
+		{"any data before none", []Member{at("b", Replica, 0, "X", 3)}, at("a", Replica, 0, "", 0), "b"},
+		{"a later epoch before a higher offset", []Member{from(at("b", Replica, 0, "Y", 3), 2)}, from(at("a", Replica, 0, "X", 90), 1), "b"},
+		{"data from before a restart of the primary", []Member{from(at("b", Replica, 0, "X", 3), 1)}, from(at("a", Replica, 0, "Y", 90), 1), "b"},
+		{"nobody waits for one that is joining", []Member{at("b", Replica, 0, "", 0)}, joining(at("a", Replica, 0, "", 0)), "b"},
+		{"the higher offset of one history", []Member{at("b", Replica, 0, "X", 91)}, at("a", Replica, 0, "X", 90), "b"},
+		{"the lowest ID if all are the same", []Member{at("b", Replica, 0, "X", 90)}, at("a", Replica, 0, "X", 90), "a"},
+	} {
+		t.Run("no lost primary: "+c.name, func(t *testing.T) {
+			m, _ := newTable(c.self)
+			m.Merge(c.live)
+			if got, ok := m.Successor("s"); !ok || got.ID != c.want {
+				t.Fatalf("successor %q, want %q", got.ID, c.want)
+			}
+		})
+	}
 	m, _ := newTable(member("p", "s", Primary, 0))
 	if s, ok := m.Successor("s"); ok {
 		t.Fatalf("shard without replicas has successor %q", s.ID)
+	}
+}
+
+// A shard whose primary has just died keeps its place on the ring as long as a
+// replica can take over, so that no other shard accepts writes for its keys.
+func TestShardWaitingForFailoverKeepsItsKeys(t *testing.T) {
+	for _, c := range []struct {
+		replID string
+		shards []string
+	}{{"X", []string{"a", "b"}}, {"", []string{"a"}}} {
+		m, ft := newTable(member("a", "a", Primary, 0))
+		m.Merge([]Member{member("p", "b", Primary, 0)})
+		ft.advance(2 * time.Second)
+		m.Tick() // p is dead
+		r := member("r", "b", Replica, 0)
+		r.ReplID = c.replID
+		m.Merge([]Member{r})
+		v := m.View(8)
+		if got := v.Ring.Nodes(); !slices.Equal(got, c.shards) {
+			t.Errorf("replica with history %q: shards %v, want %v", c.replID, got, c.shards)
+		}
+		if _, ok := v.Primaries["b"]; ok {
+			t.Error("a dead primary is listed")
+		}
+	}
+}
+
+func TestSuperseded(t *testing.T) {
+	replica := func(shard, replID, from string, epoch uint64) Member {
+		m := member("r", shard, Replica, 0)
+		m.ReplID, m.ReplFrom, m.ReplEpoch = replID, from, epoch
+		return m
+	}
+	for _, c := range []struct {
+		name  string
+		epoch uint64 // of the primary, whose history is "mine"
+		other Member
+		want  bool
+	}{
+		{"in sync", 0, replica("s", "mine", "p", 0), false},
+		{"nothing synced yet", 0, replica("s", "", "", 0), false},
+		{"data from before a restart of the primary", 0, replica("s", "before", "p", 0), true},
+		{"data from a later primary", 1, replica("s", "other", "q", 2), true},
+		{"not yet resynced after a failover", 2, replica("s", "before", "q", 1), false},
+		{"another primary of the same epoch", 1, replica("s", "other", "q", 1), false},
+		{"another shard", 0, replica("t", "before", "p", 0), false},
+	} {
+		m, ft := newTable(member("p", "s", Primary, c.epoch))
+		m.Merge([]Member{c.other})
+		if _, got := m.View(8).Superseded("mine"); got != c.want {
+			t.Errorf("%s: %v, want %v", c.name, got, c.want)
+		}
+		ft.advance(2 * time.Second)
+		m.Tick()
+		if _, got := m.View(8).Superseded("mine"); got {
+			t.Errorf("%s: a dead replica counts", c.name)
+		}
+	}
+}
+
+// Two replicas of a shard have lost everything. The one that has just started
+// never takes over, so the other one must not leave it to it.
+func TestJoiningIsGossiped(t *testing.T) {
+	st := store.New(store.Config{})
+	for _, role := range []Role{Primary, Replica} {
+		c, err := New(Config{
+			Self:         member("a", "s", role, 0),
+			ReplPosition: func() Position { return Position{ReplID: "X", Offset: 7, Primary: "p", Epoch: 3} },
+		}, server.New(server.Config{Store: st}), st)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := c.digest()[0]
+		if got.ReplID != "X" || got.ReplOffset != 7 || got.ReplFrom != "p" || got.ReplEpoch != 3 {
+			t.Errorf("position not gossiped: %+v", got)
+		}
+		if got.Joining != (role == Replica) {
+			t.Errorf("%s: joining = %v", role, got.Joining)
+		}
+		c.refresh()
+		c.members.UpdateSelf(func(m *Member) { m.Role = Replica })
+		if got := c.digest()[0].Joining; got != (role == Replica) {
+			t.Errorf("%s that is a replica now: joining = %v", role, got)
+		}
+		// It sees a primary, but only for a moment between two rounds.
+		p := member("p", "s", Primary, 1)
+		c.members.Merge([]Member{p})
+		c.refresh()
+		p.Role, p.Heartbeat = Replica, p.Heartbeat+1
+		c.members.Merge([]Member{p})
+		c.refresh()
+		if c.digest()[0].Joining {
+			t.Errorf("%s: still joining after it has seen a primary", role)
+		}
 	}
 }

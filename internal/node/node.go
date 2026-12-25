@@ -104,13 +104,16 @@ func Start(cfg *config.Config, log *slog.Logger) (*Node, error) {
 			GossipInterval: cfg.GossipInterval,
 			FailTimeout:    cfg.FailTimeout,
 			Logger:         log,
-			ReplPosition:   n.Replication.Position,
-			OnHandover:     n.Replication.Quiesce,
-			OnRole: func(r cluster.Role, primaryAddr string) {
+			ReplPosition: func() cluster.Position {
+				id, offset, from := n.Replication.Progress()
+				return cluster.Position{ReplID: id, Offset: offset, Primary: from.Primary, Epoch: from.Epoch}
+			},
+			OnHandover: n.Replication.Quiesce,
+			OnRole: func(r cluster.Role, primary cluster.Member) {
 				if r == cluster.Primary {
 					n.Replication.BecomePrimary()
 				} else {
-					n.Replication.BecomeReplica(primaryAddr)
+					n.Replication.BecomeReplicaOf(primary.Addr, replication.Term{Primary: primary.ID, Epoch: primary.Epoch})
 				}
 			},
 		}, n.Server, n.Store)

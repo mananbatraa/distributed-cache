@@ -86,6 +86,25 @@ Done:
 
 Test status: 130 top-level Go tests + 3 fuzz targets passing with -race, golangci-lint v2.16 clean.
 
+## Data loss around failovers, found by simulation (Dec 25)
+
+[deterministic-sim-tester](https://github.com/mananbatraa/deterministic-sim-tester) runs five nodes of this code and
+SDK clients under generated crashes, pauses and network faults (its `targets/dcache`).
+
+Fixed:
+- A primary that restarted before it was declared dead came back empty in the same epoch, and its replicas replaced
+  everything they had by that. Replicas now keep their data (`replication.Term`), the primary steps down
+  (`View.Superseded`) and `Successor` looks at where the data is from.
+- A migration that was still running when its primary was deposed deleted keys from the copy the node had just synced.
+- While a shard waited for its failover, other shards accepted writes for its keys, which the later NX restore dropped in
+  favour of the old value. The shard now stays on the ring and answers CLUSTERDOWN.
+- A replica that had just started, with nothing, could be chosen as the successor by its ID; it never promotes itself.
+- View changes are applied one at a time.
+
+Mixed versions: nodes without these changes ignore the new gossip fields. A cluster of both was not tested.
+
+Test status: 139 top-level Go tests + 3 fuzz targets passing with -race, golangci-lint clean.
+
 ## Next steps
 
 1. Let a demoted primary continue too, when it wrote nothing past the switch offset (Redis does). Needs proof

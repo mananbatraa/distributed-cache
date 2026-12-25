@@ -808,3 +808,67 @@ func TestParsePsyncReply(t *testing.T) {
 		}
 	}
 }
+
+func TestTermReplaces(t *testing.T) {
+	for _, c := range []struct {
+		now, old Term
+		want     bool
+	}{
+		{Term{}, Term{"p", 3}, true}, // nobody tells primaries apart
+		{Term{"p", 0}, Term{}, true},
+		{Term{"p", 1}, Term{"p", 1}, false}, // restarted, as its other history shows
+		{Term{"p", 2}, Term{"p", 1}, true},  // promoted again
+		{Term{"q", 2}, Term{"p", 1}, true},
+		{Term{"q", 1}, Term{"p", 1}, true}, // both promoted; the cluster has chosen
+		{Term{"q", 0}, Term{"p", 1}, false},
+	} {
+		if got := c.now.replaces(c.old); got != c.want {
+			t.Errorf("%+v replaces %+v: %v", c.now, c.old, got)
+		}
+	}
+}
+
+// A primary that was restarted has nothing. Its replicas must not throw their
+// data away to be like it.
+func TestReplicaKeepsDataOfARestartedPrimary(t *testing.T) {
+	before, after, next := newTestNode(t, Config{}), newTestNode(t, Config{}), newTestNode(t, Config{})
+	r := newTestNode(t, Config{})
+	if _, _, from := before.repl.Progress(); from != (Term{}) {
+		t.Fatalf("a primary has its data from %+v", from)
+	}
+	term := Term{Primary: "p", Epoch: 4}
+	r.repl.BecomeReplicaOf(before.addr, term)
+	if id, _, _ := r.repl.Progress(); id != "" {
+		t.Fatalf("a replica before its first sync has history %q", id)
+	}
+	before.set(t, "a", "1")
+	eventually(t, 5*time.Second, "sync", func() bool { return sameHistory(before, r) && r.st.Exists("a") == 1 })
+	if id, off, from := r.repl.Progress(); id != before.repl.ReplID() || off != r.repl.Offset() || from != term {
+		t.Fatalf("progress %q %d %+v", id, off, from)
+	}
+
+	after.set(t, "b", "2")
+	for _, old := range []Term{term, {Primary: "q", Epoch: 3}} {
+		r.repl.BecomeReplicaOf(after.addr, old)
+		time.Sleep(300 * time.Millisecond) // several attempts
+		if id, _, from := r.repl.Progress(); id != before.repl.ReplID() || from != term || r.st.Exists("a") != 1 || r.st.Exists("b") != 0 {
+			t.Fatalf("offered the empty store of %+v: history %q of %+v, keys %v", old, id, from, r.keyspace())
+		}
+	}
+
+	next.set(t, "c", "3")
+	r.repl.BecomeReplicaOf(next.addr, Term{Primary: "q", Epoch: 5})
+	eventually(t, 5*time.Second, "sync with a later primary", func() bool { return sameKeyspace(next, r) })
+}
+
+func TestReplicationIDsSortByAge(t *testing.T) {
+	last := ""
+	for range 100 {
+		id := newReplID()
+		if len(id) != 40 || id <= last {
+			t.Fatalf("%q after %q", id, last)
+		}
+		last = id
+		time.Sleep(time.Microsecond)
+	}
+}
