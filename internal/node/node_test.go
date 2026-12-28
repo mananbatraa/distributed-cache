@@ -559,3 +559,79 @@ func TestMetricsEndpoint(t *testing.T) {
 	}
 	h.Body.Close()
 }
+
+// A primary that is back before anybody has noticed that it was gone has an
+// empty store. Its replicas have everything, and one of them has to take over.
+func TestPrimaryRestartedAtOnceDoesNotEmptyItsReplicas(t *testing.T) {
+	p, rs := startShard(t)
+	for i := range 300 {
+		set(t, p, fmt.Sprint("k", i), "v")
+	}
+	eventually(t, 5*time.Second, "all caught up", func() bool {
+		return rs[0].Store.Len() == 300 && rs[1].Store.Len() == 300 && rs[2].Store.Len() == 300
+	})
+	addr := p.Addr()
+	p.Kill()
+	c := baseConfig("p")
+	c.Addr, c.Cluster, c.Shard, c.Seeds = addr, true, "s", []string{rs[0].Addr()}
+	nodes := append([]*Node{start(t, c)}, rs...)
+	eventually(t, 15*time.Second, "a replica took over with all keys", func() bool {
+		id := nodes[0].Cluster.View().Primaries["s"].ID
+		for _, n := range nodes {
+			if n.Cluster.View().Primaries["s"].ID != id || n.Store.Len() != 300 {
+				return false
+			}
+		}
+		return id != "" && id != "p"
+	})
+}
+
+// While a shard waits for its replica to take over, nobody else accepts writes
+// for its keys: the replica would come back with the value from before.
+func TestWriteDuringFailoverIsNotReplacedByOldValue(t *testing.T) {
+	ctx := context.Background()
+	mk := func(id, shard, role string, seeds ...string) *Node {
+		c := baseConfig(id)
+		c.Cluster, c.Shard, c.Role, c.Seeds = true, shard, role, seeds
+		return start(t, c)
+	}
+	p1 := mk("p1", "s1", "primary")
+	r1 := mk("r1", "s1", "replica", p1.Addr())
+	p2 := mk("p2", "s2", "primary", p1.Addr())
+	waitConverged(t, []*Node{p1, r1, p2}, 2)
+	var keys []string
+	for i := range 200 {
+		if k := fmt.Sprint("k", i); p2.Cluster.View().Ring.OwnerString(k) == "s1" {
+			keys = append(keys, k)
+			set(t, p1, k, "old")
+		}
+	}
+	eventually(t, 5*time.Second, "replica in sync", func() bool { return r1.Store.Len() == len(keys) })
+	eventually(t, 5*time.Second, "the replica's position is known", func() bool {
+		return len(p2.Cluster.View().Alive) == 3 && len(r1.Cluster.View().Alive) == 3
+	})
+	time.Sleep(500 * time.Millisecond) // some rounds of gossip
+	p1.Kill()
+
+	// Write every key as soon as either of the others accepts it.
+	conns := []*redis.Client{client(t, p2.Addr()), client(t, r1.Addr())}
+	written := map[string]bool{}
+	eventually(t, 15*time.Second, "all keys written", func() bool {
+		for _, k := range keys {
+			for _, c := range conns {
+				if !written[k] && c.Set(ctx, k, "new", 0).Err() == nil {
+					written[k] = true
+				}
+			}
+		}
+		return len(written) == len(keys)
+	})
+	eventually(t, 10*time.Second, "one owner per key", func() bool {
+		return r1.Cluster.View().IsPrimary() && p2.Cluster.View().Primaries["s1"].ID == "r1" && r1.Store.Len() == len(keys) && p2.Store.Len() == 0
+	})
+	for _, k := range keys {
+		if v, _ := r1.Store.Get(k); string(v) != "new" {
+			t.Fatalf("%s = %q after its write was confirmed", k, v)
+		}
+	}
+}

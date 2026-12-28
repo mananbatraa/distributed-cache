@@ -42,6 +42,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -68,6 +69,24 @@ type Config struct {
 	// ClusterManaged disables REPLICAOF: in cluster mode roles follow the
 	// cluster's failover decisions.
 	ClusterManaged bool
+}
+
+// Term is the time during which a node was the primary of its shard. The zero
+// value means that nobody has said so, as outside of a cluster.
+type Term struct {
+	Primary string // ID of the node
+	Epoch   uint64
+}
+
+// replaces reports whether a replica with data from old may give it up for that
+// of the primary of t. It must not if the epoch is lower, or if it is the same
+// node in the same epoch: a primary with another history all of a sudden was
+// restarted and has lost its data.
+func (t Term) replaces(old Term) bool {
+	if t == (Term{}) || old == (Term{}) {
+		return true
+	}
+	return t.Epoch > old.Epoch || t.Epoch == old.Epoch && t.Primary != old.Primary
 }
 
 // DefaultBacklogSize matches Redis' repl-backlog-size default.
@@ -97,6 +116,8 @@ type Manager struct {
 	// offset backlog.end of history replID. Without it only a full sync will
 	// do. Only the follow loop and setRole write it.
 	inHistory bool
+	// historyTerm says, while inHistory is set, whose history that is.
+	historyTerm Term
 	// active is set once a replica has connected since the last ID change;
 	// until then there is nobody to keep history for. Written under mu.
 	active atomic.Bool
@@ -148,9 +169,14 @@ func New(cfg Config) *Manager {
 	}
 }
 
+// newReplID makes an ID of 40 hexadecimal digits, as in Redis. It is random after
+// the time in the first 16, so that of two histories that one primary has begun in
+// the same epoch, the cluster can tell which one was first: the one before a
+// restart, which made the primary begin with nothing.
 func newReplID() string {
 	id := make([]byte, 20)
-	_, _ = rand.Read(id)
+	binary.BigEndian.PutUint64(id, uint64(time.Now().UnixNano()))
+	_, _ = rand.Read(id[8:])
 	return hex.EncodeToString(id)
 }
 
@@ -186,6 +212,19 @@ func (m *Manager) Position() (id string, offset int64) {
 		return "", 0
 	}
 	return m.replID, m.backlog.end
+}
+
+// Progress is Position together with the primary that a replica's data is from.
+func (m *Manager) Progress() (id string, offset int64, from Term) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.isReplica.Load() {
+		return m.replID, m.backlog.end, Term{}
+	}
+	if !m.inHistory {
+		return "", 0, Term{}
+	}
+	return m.replID, m.backlog.end, m.historyTerm
 }
 
 // Quiesce stops the heartbeats of a primary that is about to hand its shard
@@ -551,18 +590,23 @@ func (m *Manager) Replicas() []ReplicaInfo {
 // is ignored and the keyspace mirrors the primary. An empty addr stops
 // following and makes the node writable again (promotion).
 func (m *Manager) Follow(addr string) {
-	m.setRole(addr != "", addr)
+	m.setRole(addr != "", addr, Term{})
 }
 
 // BecomeReplica makes the node a read-only replica. addr may be empty while
 // the cluster has no primary for the shard yet: the node then stays
 // read-only without following anyone.
-func (m *Manager) BecomeReplica(addr string) { m.setRole(true, addr) }
+func (m *Manager) BecomeReplica(addr string) { m.setRole(true, addr, Term{}) }
+
+// BecomeReplicaOf is BecomeReplica for a cluster that tells primaries apart. The
+// node then keeps the data it has from one term if the primary of an older one,
+// or the same one after a restart, offers to replace it.
+func (m *Manager) BecomeReplicaOf(addr string, term Term) { m.setRole(true, addr, term) }
 
 // BecomePrimary stops following and makes the node writable.
-func (m *Manager) BecomePrimary() { m.setRole(false, "") }
+func (m *Manager) BecomePrimary() { m.setRole(false, "", Term{}) }
 
-func (m *Manager) setRole(replica bool, addr string) {
+func (m *Manager) setRole(replica bool, addr string, term Term) {
 	m.followMu.Lock()
 	defer m.followMu.Unlock()
 	if m.followCancel != nil {
@@ -611,7 +655,7 @@ func (m *Manager) setRole(replica bool, addr string) {
 	m.followDone = make(chan struct{})
 	go func() {
 		defer close(m.followDone)
-		m.followLoop(ctx, addr)
+		m.followLoop(ctx, addr, term)
 	}()
 }
 
@@ -666,10 +710,10 @@ func (m *Manager) Close() {
 	m.mu.Unlock()
 }
 
-func (m *Manager) followLoop(ctx context.Context, addr string) {
+func (m *Manager) followLoop(ctx context.Context, addr string, term Term) {
 	backoff := 100 * time.Millisecond
 	for {
-		err := m.syncOnce(ctx, addr)
+		err := m.syncOnce(ctx, addr, term)
 		m.linkUp.Store(false)
 		m.syncing.Store(false)
 		if ctx.Err() != nil {
@@ -699,7 +743,7 @@ func (c countingReader) Read(p []byte) (int, error) {
 // syncOnce runs one replication session: handshake, then apply commands
 // until the link fails. While in sync, m.replID and the backlog follow the
 // primary's, so the next session can continue where this one stopped.
-func (m *Manager) syncOnce(ctx context.Context, addr string) error {
+func (m *Manager) syncOnce(ctx context.Context, addr string, term Term) error {
 	var d net.Dialer
 	dctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	nc, err := d.DialContext(dctx, "tcp", addr)
@@ -746,13 +790,18 @@ func (m *Manager) syncOnce(ctx context.Context, addr string) error {
 		inSync = true
 		// After a failover the same history goes on under a new ID.
 		m.mu.Lock()
-		m.replID = replID
+		m.replID, m.historyTerm = replID, term
 		m.mu.Unlock()
 		m.partialSyncs.Add(1)
 		m.linkUp.Store(true)
 		m.log.Info("partial resync", "primary", addr, "offset", wantOff)
 	} else {
 		m.mu.Lock()
+		if m.inHistory && replID != m.replID && !term.replaces(m.historyTerm) {
+			from := m.historyTerm
+			m.mu.Unlock()
+			return fmt.Errorf("%w: it is from %s in epoch %d", errKeepData, from.Primary, from.Epoch)
+		}
 		m.inHistory = false // our keyspace is about to be replaced
 		m.mu.Unlock()
 		m.syncing.Store(true)
@@ -801,7 +850,7 @@ func (m *Manager) syncOnce(ctx context.Context, addr string) error {
 			base = consumed() - syncedAt
 			inSync = true
 			m.mu.Lock()
-			m.replID = replID
+			m.replID, m.historyTerm = replID, term
 			m.backlog.resetTo(syncedAt)
 			m.inHistory = true
 			m.mu.Unlock()
@@ -853,6 +902,10 @@ func parsePsyncReply(v resp.Value) (replID string, partial bool, err error) {
 	}
 	return "", false, fmt.Errorf("unexpected PSYNC reply %q", v.Str)
 }
+
+// errKeepData means that the primary has less than this replica, which should
+// rather take over from it.
+var errKeepData = errors.New("the primary has lost its data, keeping ours")
 
 var errBadStream = errors.New("malformed replication stream")
 

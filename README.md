@@ -232,13 +232,14 @@ rest.
 pushes its member table to two random peers, which merge by keeping the newer
 entry (`incarnation`, then heartbeat; the incarnation is the process start time,
 so a restarted node wins over its old self). A member silent for 3 s is dead
-and dropped from the ring; dead members are not gossiped, so they fade out. A
+(its shard leaves the ring if no replica can take over); dead members are not gossiped, so they fade out. A
 graceful shutdown gossips `left` to every peer at once.
 
 **Failover with epochs.** Members are grouped into shards; the shard's primary
 is the alive primary with the highest epoch. If a shard has no primary for
 1 s, a replica promotes itself with `epoch = max seen + 1` (at once
-if the primary left gracefully). Replicas gossip their replication ID and
+if the primary left gracefully), or `+ 2` if it has a complete copy, so that after
+a partition it wins against one that was promoted with nothing. Replicas gossip their replication ID and
 offset, and compare them directly with each other before anyone promotes: the
 one furthest in the lost primary's history wins (ties go to the lowest ID), which
 loses the fewest acknowledged writes and lets the others continue from it. A
@@ -246,12 +247,30 @@ primary that leaves gracefully stops its heartbeats first, so the offsets being
 compared stand still. A recovered old primary sees the higher
 epoch, demotes itself, flushes and resyncs from the new primary.
 
+**A primary that restarts faster than anybody notices.** It is back within the
+3 s, in its old role and epoch, with an empty store, so nothing looks like a
+failover. Its replicas must not copy that emptiness. Each remembers whose history
+its data is from (primary and epoch), refuses a full sync from the same primary
+in the same epoch under another replication ID, and gossips that origin. The
+restarted primary sees it and steps down, and the replica takes over as after a
+crash. So that no write is accepted only to be lost with that step, a node
+answers `CLUSTERDOWN` until its first round of gossip is over, usually a
+millisecond after the start. Replication IDs begin with the time they were made, so if some replicas
+follow the old run and some the new one, the old one wins.
+
 **Rebalancing with NX restores.** After every view change (and every 10 s as
 a safety net) a primary scans its keys and pipelines any key it no longer
 owns to the owner with `DCACHE.RESTORE key expire-at value`, which only sets
 the key if the owner does not have it yet, so a value written on the new
 owner after the ring changed is never overwritten. The local copy is then
-deleted only if it was not modified in the meantime.
+deleted only if it was not modified in the meantime, and only if this node is
+still a primary: a deposed one may already have replaced its keys by a copy of
+the new primary's.
+
+A shard whose primary is gone stays on the ring as long as it has a replica to
+take over, and its keys answer `CLUSTERDOWN` until then. If they moved to other
+shards for these seconds, a write accepted there would come back to a promoted
+replica that still has the older value, and lose against it.
 
 **A cached clock on the request path.** The store needs the time on every
 command (TTL checks, LRU access stamps), and a CPU profile of the pipelined

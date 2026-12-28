@@ -31,16 +31,26 @@ type Config struct {
 	MigrateBatch      int           // keys per migration pipeline, default 256
 	Logger            *slog.Logger
 	// OnRole is called whenever this node's role or its shard's primary
-	// address changes (replication follows it).
-	OnRole func(role Role, primaryAddr string)
-	// ReplPosition reports this node's replication ID and offset, which is
+	// changes (replication follows it). primary is the zero Member if this
+	// node is the primary or there is none. Calls do not overlap.
+	OnRole func(role Role, primary Member)
+	// ReplPosition reports this node's place in the replication stream. It is
 	// gossiped so the most up-to-date replica wins a failover. Optional.
-	ReplPosition func() (id string, offset int64)
+	ReplPosition func() Position
 	// OnHandover is called when this node, a primary with replicas, is about
 	// to leave and hand its shard to one of them. Optional.
 	OnHandover func()
 	// OnView is called after every layout change (metrics).
 	OnView func(*View)
+}
+
+// Position is a node's place in a replication stream.
+type Position struct {
+	ReplID string
+	Offset int64
+	// Primary and Epoch say, for a replica, from whom it has its data.
+	Primary string
+	Epoch   uint64
 }
 
 // Stats are cumulative cluster counters.
@@ -65,9 +75,11 @@ type Cluster struct {
 	log     *slog.Logger
 
 	kick          chan struct{}
+	refreshMu     sync.Mutex   // one refresh at a time, so that the latest view wins
+	roleMu        sync.RWMutex // held for writing while the role changes
 	mu            sync.Mutex
 	lastRole      Role
-	lastPrimary   string
+	lastPrimary   Member // only ID, Addr and Epoch
 	sawPrimary    bool
 	missingSince  time.Time
 	gossipRounds  atomic.Uint64
@@ -77,6 +89,7 @@ type Cluster struct {
 	viewChanges   atomic.Uint64
 	failovers     atomic.Uint64
 	rebalances    atomic.Uint64
+	joined        atomic.Bool // has gossiped once, or tried to
 	leaving       atomic.Bool
 }
 
@@ -116,6 +129,7 @@ func New(cfg Config, srv *server.Server, st *store.Store) (*Cluster, error) {
 		cfg.Logger = slog.New(slog.DiscardHandler)
 	}
 	cfg.Self.Heartbeat = 1
+	cfg.Self.Joining = cfg.Self.Role == Replica
 	if cfg.Self.Incarnation == 0 {
 		cfg.Self.Incarnation = time.Now().UnixNano()
 	}
@@ -162,7 +176,9 @@ func (c *Cluster) Locate(key []byte, write, replicaOK bool) (string, bool) {
 		return "", false
 	}
 	if p.ID == v.Self.ID && !c.leaving.Load() {
-		return "", true
+		// A primary that was restarted may learn from the others that it has lost
+		// its data and has to step down. What it accepted before would be lost.
+		return "", c.joined.Load()
 	}
 	if !write && replicaOK && v.Self.Shard == shard && v.Self.Role == Replica {
 		return "", true
@@ -175,6 +191,8 @@ func (c *Cluster) Run(ctx context.Context) {
 	c.refresh()
 	go c.rebalanceLoop(ctx)
 	c.gossipRound(ctx) // join quickly
+	c.checkFailover(ctx)
+	c.joined.Store(true)
 	t := time.NewTicker(c.cfg.GossipInterval)
 	defer t.Stop()
 	for {
@@ -182,9 +200,10 @@ func (c *Cluster) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			if c.members.Tick() {
-				c.refresh()
-			}
+			c.members.Tick()
+			// Also without a change here: a replica that has completed its first
+			// sync can keep its shard on the ring.
+			c.refresh()
 			c.gossipRound(ctx)
 			c.checkFailover(ctx)
 		}
@@ -236,8 +255,15 @@ func (c *Cluster) gossipRound(ctx context.Context) {
 // position.
 func (c *Cluster) digest() []Member {
 	if c.cfg.ReplPosition != nil {
-		id, off := c.cfg.ReplPosition()
-		c.members.UpdateSelf(func(m *Member) { m.ReplID, m.ReplOffset = id, off })
+		p := c.cfg.ReplPosition()
+		c.mu.Lock()
+		joining := !c.sawPrimary
+		c.mu.Unlock()
+		c.members.UpdateSelf(func(m *Member) {
+			m.ReplID, m.ReplOffset = p.ReplID, p.Offset
+			m.ReplFrom, m.ReplEpoch = p.Primary, p.Epoch
+			m.Joining = m.Role == Replica && joining
+		})
 	}
 	return c.members.Digest()
 }
@@ -267,8 +293,17 @@ func (c *Cluster) gossipWith(ctx context.Context, addr string) error {
 
 // refresh recomputes the view and reacts to changes.
 func (c *Cluster) refresh() {
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
 	nv := c.members.View(c.cfg.VNodes)
 	old := c.view.Swap(nv)
+	if _, ok := nv.Primaries[nv.Self.Shard]; ok {
+		// Not only once per round: a replica can copy everything from a primary
+		// that is gone before the next one, and must be able to replace it.
+		c.mu.Lock()
+		c.sawPrimary = true
+		c.mu.Unlock()
+	}
 	if old != nil && viewsEqual(old, nv) {
 		return
 	}
@@ -304,16 +339,18 @@ func viewsEqual(a, b *View) bool {
 
 func (c *Cluster) notifyRole(v *View) {
 	role := v.Self.Role
-	primaryAddr := ""
+	var primary Member
 	if p, ok := v.Primaries[v.Self.Shard]; ok && p.ID != v.Self.ID {
-		primaryAddr = p.Addr
+		primary = Member{ID: p.ID, Addr: p.Addr, Epoch: p.Epoch}
 	}
 	c.mu.Lock()
-	changed := role != c.lastRole || primaryAddr != c.lastPrimary
-	c.lastRole, c.lastPrimary = role, primaryAddr
+	changed := role != c.lastRole || primary != c.lastPrimary
+	c.lastRole, c.lastPrimary = role, primary
 	c.mu.Unlock()
 	if changed && c.cfg.OnRole != nil {
-		c.cfg.OnRole(role, primaryAddr)
+		c.roleMu.Lock()
+		defer c.roleMu.Unlock()
+		c.cfg.OnRole(role, primary)
 	}
 }
 
@@ -332,6 +369,16 @@ func (c *Cluster) checkFailover(ctx context.Context) {
 			c.log.Warn("demoting to replica: shard has a newer primary", "primary", p.ID, "epoch", p.Epoch)
 			c.members.UpdateSelf(func(m *Member) { m.Role = Replica })
 			c.refresh()
+			return
+		}
+		if c.cfg.ReplPosition == nil {
+			return
+		}
+		// The replicas' positions change without a new view, so look again.
+		if r, ok := c.members.View(c.cfg.VNodes).Superseded(c.cfg.ReplPosition().ReplID); ok {
+			c.log.Warn("stepping down: a replica has data that this primary has lost", "replica", r.ID, "from", r.ReplFrom, "epoch", r.ReplEpoch)
+			c.members.UpdateSelf(func(m *Member) { m.Role = Replica })
+			c.refresh()
 		}
 	case Replica:
 		if !c.failoverDue(v, hasPrimary) || !c.isSuccessor(ctx, v) {
@@ -340,12 +387,24 @@ func (c *Cluster) checkFailover(ctx context.Context) {
 		c.mu.Lock()
 		c.missingSince = time.Time{}
 		c.mu.Unlock()
-		epoch := c.members.MaxEpoch(self.Shard) + 1
+		epoch := c.nextEpoch()
 		c.log.Warn("primary lost: promoting self", "shard", self.Shard, "epoch", epoch)
 		c.members.UpdateSelf(func(m *Member) { m.Role = Primary; m.Epoch = epoch })
 		c.failovers.Add(1)
 		c.refresh()
 	}
+}
+
+// nextEpoch is the epoch in which this replica takes over. One with a complete
+// copy skips an epoch. If a partition has another replica take over at the same
+// time, and that one has nothing, for example because it was the primary and has
+// restarted, the one with the data wins when they meet again.
+func (c *Cluster) nextEpoch() uint64 {
+	epoch := c.members.MaxEpoch(c.members.Self().Shard) + 1
+	if c.cfg.ReplPosition != nil && c.cfg.ReplPosition().ReplID != "" {
+		epoch++
+	}
+	return epoch
 }
 
 // failoverDue reports whether this replica's shard has been without a primary
@@ -354,7 +413,6 @@ func (c *Cluster) failoverDue(v *View, hasPrimary bool) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if hasPrimary {
-		c.sawPrimary = true
 		c.missingSince = time.Time{}
 		return false
 	}
@@ -484,7 +542,9 @@ func (c *Cluster) rebalance(ctx context.Context) error {
 			if !ok {
 				continue
 			}
-			if p.ID == v.Self.ID && !c.leaving.Load() {
+			// The other primary of our own shard has taken over, and this node
+			// is about to become its replica and to copy everything from it.
+			if p.Shard == v.Self.Shard && !c.leaving.Load() {
 				continue
 			}
 			b := byAddr[p.Addr]
@@ -520,6 +580,13 @@ func (c *Cluster) migrate(ctx context.Context, addr string, items []store.Item) 
 	replies, err := c.peers.Pipeline(ctx, addr, cmds)
 	if err != nil {
 		return err
+	}
+	// This node may have become a replica while it waited for the replies. Its
+	// keys are then a copy of what its primary has, and not its own to delete.
+	c.roleMu.RLock()
+	defer c.roleMu.RUnlock()
+	if c.members.Self().Role != Primary {
+		return errors.New("not a primary any more")
 	}
 	for i, r := range replies {
 		if r.Type == '-' {
