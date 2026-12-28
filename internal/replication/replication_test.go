@@ -577,6 +577,41 @@ func BenchmarkResyncAfterFailover(b *testing.B) {
 	}
 }
 
+// A replica must not follow a primary that gives its keys away.
+func TestRefuseDisconnectsReplicas(t *testing.T) {
+	p, r := newTestNode(t, Config{}), newTestNode(t, Config{})
+	r.repl.Follow(p.addr)
+	eventually(t, 5*time.Second, "in sync", func() bool { return r.repl.Stats().LinkUp })
+	p.repl.Refuse()
+	eventually(t, 5*time.Second, "disconnected", func() bool { return !r.repl.Stats().LinkUp && len(p.repl.Replicas()) == 0 })
+	time.Sleep(300 * time.Millisecond) // the replica tries again
+	if st := r.repl.Stats(); st.LinkUp || st.FullSyncs != 1 || st.PartialSyncs != 0 {
+		t.Errorf("connected again: %+v", st)
+	}
+}
+
+// A replica that has lost its link a few times is not slower to come back for that.
+func TestBackoffStartsAgainAfterASync(t *testing.T) {
+	p, r := newTestNode(t, Config{}), newTestNode(t, Config{})
+	r.repl.Follow(p.addr)
+	begin := time.Now()
+	const drops = 6 // with doubling pauses they would take 6 s
+	for i := range uint64(drops + 1) {
+		eventually(t, 10*time.Second, "in sync", func() bool {
+			st := r.repl.Stats()
+			return st.LinkUp && st.FullSyncs+st.PartialSyncs == i+1
+		})
+		p.repl.mu.Lock()
+		for s := range p.repl.streams {
+			s.close()
+		}
+		p.repl.mu.Unlock()
+	}
+	if took := time.Since(begin); took > 3*time.Second {
+		t.Errorf("%d short interruptions took %v", drops, took)
+	}
+}
+
 func TestPsyncRepliesFromBacklog(t *testing.T) {
 	primary := newTestNode(t, Config{})
 	// Activate the backlog with a first replica handshake.

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os/exec"
 	"strings"
@@ -506,5 +507,25 @@ func TestRedisCLI(t *testing.T) {
 	out, err := cmd.CombinedOutput()
 	if err != nil || !strings.Contains(string(out), "10") {
 		t.Fatalf("stdin mode: %v\n%s", err, out)
+	}
+}
+
+// A connection that is accepted while the server closes must not keep it open.
+func TestConnectionAcceptedDuringClose(t *testing.T) {
+	s := New(Config{Store: store.New(store.Config{}), MaxClients: 10})
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := s.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	ours, theirs := net.Pipe()
+	defer theirs.Close()
+	s.handle(ours)
+	_ = theirs.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := theirs.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Errorf("read: %v, want the end of the connection", err)
+	}
+	if n := s.ClientCount(); n != 0 {
+		t.Errorf("%d connections", n)
 	}
 }

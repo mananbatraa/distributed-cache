@@ -109,6 +109,7 @@ func Start(cfg *config.Config, log *slog.Logger) (*Node, error) {
 				return cluster.Position{ReplID: id, Offset: offset, Primary: from.Primary, Epoch: from.Epoch}
 			},
 			OnHandover: n.Replication.Quiesce,
+			OnEvacuate: n.Replication.Refuse,
 			OnRole: func(r cluster.Role, primary cluster.Member) {
 				if r == cluster.Primary {
 					n.Replication.BecomePrimary()

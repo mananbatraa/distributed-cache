@@ -40,6 +40,9 @@ type Config struct {
 	// OnHandover is called when this node, a primary with replicas, is about
 	// to leave and hand its shard to one of them. Optional.
 	OnHandover func()
+	// OnEvacuate is called when this node, a primary that no replica can replace,
+	// is about to leave and to give its keys to other shards. Optional.
+	OnEvacuate func()
 	// OnView is called after every layout change (metrics).
 	OnView func(*View)
 }
@@ -77,6 +80,7 @@ type Cluster struct {
 	kick          chan struct{}
 	refreshMu     sync.Mutex   // one refresh at a time, so that the latest view wins
 	roleMu        sync.RWMutex // held for writing while the role changes
+	failoverMu    sync.Mutex   // held while this node decides about its role
 	mu            sync.Mutex
 	lastRole      Role
 	lastPrimary   Member // only ID, Addr and Epoch
@@ -357,6 +361,8 @@ func (c *Cluster) notifyRole(v *View) {
 // checkFailover promotes this replica if its shard lost its primary, and
 // demotes this primary if another primary of the shard has a newer epoch.
 func (c *Cluster) checkFailover(ctx context.Context) {
+	c.failoverMu.Lock()
+	defer c.failoverMu.Unlock()
 	if c.leaving.Load() {
 		return
 	}
@@ -387,12 +393,17 @@ func (c *Cluster) checkFailover(ctx context.Context) {
 		c.mu.Lock()
 		c.missingSince = time.Time{}
 		c.mu.Unlock()
-		epoch := c.nextEpoch()
-		c.log.Warn("primary lost: promoting self", "shard", self.Shard, "epoch", epoch)
-		c.members.UpdateSelf(func(m *Member) { m.Role = Primary; m.Epoch = epoch })
-		c.failovers.Add(1)
-		c.refresh()
+		c.promote("primary lost: promoting self")
 	}
+}
+
+// promote makes this replica the primary of its shard.
+func (c *Cluster) promote(why string) {
+	epoch := c.nextEpoch()
+	c.log.Warn(why, "shard", c.members.Self().Shard, "epoch", epoch)
+	c.members.UpdateSelf(func(m *Member) { m.Role = Primary; m.Epoch = epoch })
+	c.failovers.Add(1)
+	c.refresh()
 }
 
 // nextEpoch is the epoch in which this replica takes over. One with a complete
@@ -430,20 +441,7 @@ func (c *Cluster) failoverDue(v *View, hasPrimary bool) bool {
 // shard's other replicas directly; without the primary their offsets no
 // longer move, and all of them reach the same answer.
 func (c *Cluster) isSuccessor(ctx context.Context, v *View) bool {
-	var wg sync.WaitGroup
-	for _, r := range v.Replicas[v.Self.Shard] {
-		if r.ID == v.Self.ID {
-			continue
-		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if err := c.gossipWith(ctx, r.Addr); err != nil {
-				c.log.Debug("could not compare offsets", "peer", r.Addr, "err", err)
-			}
-		}()
-	}
-	wg.Wait()
+	c.exchange(ctx, v.Replicas[v.Self.Shard])
 	if _, ok := c.view.Load().Primaries[v.Self.Shard]; ok {
 		return false // another replica was faster, or the primary is back
 	}
@@ -462,57 +460,207 @@ func (c *Cluster) primaryLeft(shard string) bool {
 	return false
 }
 
-// Leave announces a graceful departure. A primary with replicas hands its
-// shard to a replica; a primary without replicas first migrates its keys
-// to their new owners. ctx bounds the whole operation.
+// Leave is a graceful departure: whatever this node is the only one to have is
+// given to somebody else first. A primary hands its shard to a replica as soon as
+// one has everything. Without a replica, it moves its keys to their new owners. A
+// replica leaves at once, unless its shard has lost its primary and nobody else
+// has the data. ctx bounds the whole operation, and an error means that some keys
+// may be lost.
 func (c *Cluster) Leave(ctx context.Context) error {
-	v := c.view.Load()
-	hasReplica := len(v.Replicas[v.Self.Shard]) > 0
+	// A failover that is in progress decides whether this node is the primary.
+	c.failoverMu.Lock()
+	if c.holdsLastCopy(ctx) {
+		// Do what a primary does, instead of waiting until it is my turn.
+		c.promote("leaving with the only copy: promoting self")
+	}
+	c.refresh() // the view may be older than the last failover
+	primary := c.view.Load().IsPrimary()
+	if !primary {
+		c.leaving.Store(true)
+	}
+	c.failoverMu.Unlock()
+	evacuate := primary && !c.handOver(ctx)
 	c.leaving.Store(true)
-	if v.Self.Role == Primary && hasReplica && c.cfg.OnHandover != nil {
-		c.cfg.OnHandover()
+	if evacuate && c.cfg.OnEvacuate != nil {
+		c.cfg.OnEvacuate()
 	}
 	c.members.UpdateSelf(func(m *Member) { m.Left = true })
+	v := c.view.Load() // still with this node
 	c.refresh()
 	// Tell everyone directly instead of waiting for gossip to spread.
-	var wg sync.WaitGroup
-	for _, m := range v.Alive {
-		if m.ID == v.Self.ID {
-			continue
-		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			_ = c.gossipWith(ctx, m.Addr)
-		}()
-	}
-	wg.Wait()
+	c.exchange(ctx, v.Alive)
 	var err error
-	if v.Self.Role == Primary && !hasReplica {
-		err = c.rebalance(ctx)
-		if n := c.store.Len(); n > 0 && err == nil {
-			err = fmt.Errorf("%d keys could not be handed off", n)
-		}
+	if evacuate {
+		err = c.evacuate(ctx)
 	}
 	c.peers.Close()
 	return err
 }
 
+// exchange gossips with these members directly, apart from this node itself.
+func (c *Cluster) exchange(ctx context.Context, members []Member) {
+	self := c.members.Self().ID
+	var wg sync.WaitGroup
+	for _, m := range members {
+		if m.ID == self {
+			continue
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := c.gossipWith(ctx, m.Addr); err != nil {
+				c.log.Debug("could not exchange digests", "peer", m.Addr, "err", err)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+// holdsLastCopy reports whether this node is a replica with the only good copy
+// of its shard. That is so if the primary has just left or was restarted, and
+// this node was about to take over.
+func (c *Cluster) holdsLastCopy(ctx context.Context) bool {
+	if c.cfg.ReplPosition == nil || c.members.Self().Role != Replica {
+		return false
+	}
+	pos := c.cfg.ReplPosition()
+	if pos.ReplID == "" {
+		return false
+	}
+	v := c.view.Load()
+	var shard []Member
+	for _, m := range v.Alive {
+		if m.Shard == v.Self.Shard {
+			shard = append(shard, m)
+		}
+	}
+	c.exchange(ctx, shard)
+	v = c.view.Load()
+	if p, ok := v.Primaries[v.Self.Shard]; ok {
+		return pos.Epoch > p.Epoch || pos.Epoch == p.Epoch && pos.Primary == p.ID && c.member(p.ID).ReplID != pos.ReplID
+	}
+	if c.hasCopy(v.Replicas[v.Self.Shard], pos) {
+		return false
+	}
+	s, ok := c.members.Successor(v.Self.Shard)
+	return ok && s.ID == v.Self.ID
+}
+
+// member returns what this node knows about a member by now. A view is only as
+// recent as the last change of the layout, and replication goes on without one.
+func (c *Cluster) member(id string) Member {
+	for _, m := range c.members.Members() {
+		if m.ID == id && m.Status == Alive {
+			return m.Member
+		}
+	}
+	return Member{}
+}
+
+// hasCopy reports whether one of the members, apart from this node, is known to
+// have everything up to a position.
+func (c *Cluster) hasCopy(members []Member, pos Position) bool {
+	self := c.members.Self().ID
+	return slices.ContainsFunc(members, func(m Member) bool {
+		now := c.member(m.ID)
+		return m.ID != self && now.ReplID == pos.ReplID && now.ReplOffset >= pos.Offset
+	})
+}
+
+// handOver waits until a replica has everything that this primary has, so that it
+// can take over without a loss. It reports false if there is no replica, or none
+// that gets that far in half of the time that ctx allows. Until a replica follows,
+// which can take a while after a restart, the node goes on as the primary. Then it
+// takes no more writes, so that the replica can catch up.
+func (c *Cluster) handOver(ctx context.Context) bool {
+	replicas := func(v *View) []Member { return v.Replicas[v.Self.Shard] }
+	if c.cfg.ReplPosition == nil {
+		return len(replicas(c.view.Load())) > 0
+	}
+	limit := 10 * time.Second
+	if end, ok := ctx.Deadline(); ok {
+		limit = time.Until(end) / 2
+	}
+	ctx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	// A replica may have come back that this node has not heard of yet.
+	c.exchange(ctx, c.view.Load().Alive)
+	for pause := 5 * time.Millisecond; ; pause = min(2*pause, 200*time.Millisecond) {
+		v := c.view.Load()
+		if !v.IsPrimary() {
+			return true // somebody else has taken over
+		}
+		if len(replicas(v)) == 0 {
+			return false
+		}
+		before := c.cfg.ReplPosition()
+		c.exchange(ctx, replicas(v))
+		if _, ok := c.members.View(c.cfg.VNodes).Superseded(before.ReplID); ok {
+			return true // a replica has what this node has lost in a restart
+		}
+		// A write that was already on its way when the node stopped to take more
+		// changes the position.
+		if c.leaving.Load() && before == c.cfg.ReplPosition() && c.hasCopy(replicas(v), before) {
+			return true
+		}
+		if !c.leaving.Load() && c.hasCopy(replicas(v), Position{ReplID: before.ReplID}) {
+			if c.cfg.OnHandover != nil {
+				c.cfg.OnHandover()
+			}
+			c.leaving.Store(true)
+			continue
+		}
+		select {
+		case <-ctx.Done():
+			c.log.Warn("no replica has a complete copy, moving the keys to other shards")
+			return false
+		case <-time.After(pause):
+		}
+	}
+}
+
+// evacuate moves all keys of a node that has left to their new owners. It tries
+// again until ctx is done or there is nobody to give them to.
+func (c *Cluster) evacuate(ctx context.Context) error {
+	for pause := 50 * time.Millisecond; ; pause = min(2*pause, 200*time.Millisecond) {
+		err := c.rebalance(ctx, true)
+		n := c.store.Len()
+		if n == 0 {
+			return nil
+		}
+		err = errors.Join(fmt.Errorf("%d keys could not be handed off", n), err)
+		if len(c.view.Load().Alive) == 0 {
+			return err
+		}
+		c.log.Warn("handoff incomplete, trying again", "err", err)
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(pause):
+		}
+	}
+}
+
 func (c *Cluster) rebalanceLoop(ctx context.Context) {
 	t := time.NewTicker(c.cfg.RebalanceInterval)
 	defer t.Stop()
+	var again <-chan time.Time // set if the last attempt was incomplete
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-c.kick:
 		case <-t.C:
+		case <-again:
 		}
+		again = nil
 		if c.leaving.Load() {
 			continue
 		}
-		if err := c.rebalance(ctx); err != nil {
+		if err := c.rebalance(ctx, false); err != nil {
 			c.log.Warn("rebalance incomplete", "err", err)
+			// The owner may not know yet that it is the owner.
+			again = time.After(c.cfg.GossipInterval)
 		}
 	}
 }
@@ -521,9 +669,13 @@ func (c *Cluster) rebalanceLoop(ctx context.Context) {
 // owner's primary. Keys are restored with NX semantics, so a value the
 // owner already has (written there after the ring changed) wins, and the
 // local copy is removed only if it was not overwritten in the meantime.
-func (c *Cluster) rebalance(ctx context.Context) error {
+//
+// evacuating says that the node has left and gives away all it has, also to a new
+// primary of its own shard. Otherwise that one has a copy already, and may still be
+// following this node: deleting a key here would delete it there, too.
+func (c *Cluster) rebalance(ctx context.Context, evacuating bool) error {
 	v := c.view.Load()
-	if v.Self.Role != Primary && !c.leaving.Load() {
+	if v.Self.Role != Primary && !evacuating {
 		return nil // replicas mirror their primary
 	}
 	if v.Ring.Len() == 0 {
@@ -544,7 +696,7 @@ func (c *Cluster) rebalance(ctx context.Context) error {
 			}
 			// The other primary of our own shard has taken over, and this node
 			// is about to become its replica and to copy everything from it.
-			if p.Shard == v.Self.Shard && !c.leaving.Load() {
+			if p.Shard == v.Self.Shard && !evacuating {
 				continue
 			}
 			b := byAddr[p.Addr]
@@ -591,6 +743,9 @@ func (c *Cluster) migrate(ctx context.Context, addr string, items []store.Item) 
 	for i, r := range replies {
 		if r.Type == '-' {
 			return fmt.Errorf("%s", r.Str)
+		}
+		if c.view.Load().Owns([]byte(items[i].Key)) {
+			continue // the layout has changed again, and the key is back here to stay
 		}
 		if c.store.DeleteIf(items[i].Key, items[i].Val) {
 			c.migrated.Add(1)

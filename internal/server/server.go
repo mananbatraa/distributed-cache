@@ -163,6 +163,11 @@ func (s *Server) ListenAndServe(addr string) error {
 
 func (s *Server) handle(nc net.Conn) {
 	s.mu.Lock()
+	if s.closed.Load() { // accepted at the last moment; Close does not see it
+		s.mu.Unlock()
+		_ = nc.Close()
+		return
+	}
 	if s.maxClients > 0 && len(s.conns) >= s.maxClients {
 		s.mu.Unlock()
 		s.rejected.Add(1)
@@ -194,8 +199,8 @@ func (s *Server) handle(nc net.Conn) {
 // Close stops listeners and closes every connection, then waits for
 // connection goroutines to exit or ctx to expire.
 func (s *Server) Close(ctx context.Context) error {
-	s.closed.Store(true)
 	s.mu.Lock()
+	s.closed.Store(true)
 	for _, l := range s.listeners {
 		_ = l.Close()
 	}

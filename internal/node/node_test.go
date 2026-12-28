@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -94,7 +95,10 @@ func TestStandaloneReplication(t *testing.T) {
 		v, _ := rc.Get(ctx, "after:199").Result()
 		return v == "199"
 	})
-	eventually(t, 5*time.Second, "keyspaces equal", func() bool { return replica.Store.Len() == primary.Store.Len() })
+	// The same number of keys is not enough: one was deleted and another one added.
+	eventually(t, 5*time.Second, "keyspaces equal", func() bool {
+		return replica.Store.Len() == primary.Store.Len() && replica.Replication.Offset() == primary.Replication.Offset()
+	})
 	if _, err := rc.Get(ctx, "before:0").Result(); !errors.Is(err, redis.Nil) {
 		t.Fatal("delete not replicated")
 	}
@@ -633,5 +637,115 @@ func TestWriteDuringFailoverIsNotReplacedByOldValue(t *testing.T) {
 		if v, _ := r1.Store.Get(k); string(v) != "new" {
 			t.Fatalf("%s = %q after its write was confirmed", k, v)
 		}
+	}
+}
+
+// leave shuts a node down as cmd/dcache does, and fails the test if that loses something.
+func leave(t *testing.T, n *Node) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := n.Shutdown(ctx); err != nil {
+		t.Fatalf("%s: %v", n.Config.NodeID, err)
+	}
+}
+
+// Everything that was confirmed before the shutdown is on the replica that takes over,
+// also what was written in the last instant.
+func TestGracefulLeaveKeepsTheLastWrites(t *testing.T) {
+	p, rs := startShard(t)
+	const keys = 20_000
+	value := strings.Repeat("v", 2000)
+	for i := range keys {
+		set(t, p, fmt.Sprint("k", i), value)
+	}
+	leave(t, p) // the replicas cannot have all of it yet
+	eventually(t, 15*time.Second, "all keys on all replicas", func() bool {
+		return rs[0].Store.Len() == keys && rs[1].Store.Len() == keys && rs[2].Store.Len() == keys
+	})
+}
+
+// Two nodes that are restarted one after the other, as in an update. The second one
+// has to wait until the first one has the data.
+func TestRollingRestartKeepsTheData(t *testing.T) {
+	mk := func(id, role, addr string, seeds ...string) *Node {
+		c := baseConfig(id)
+		c.Cluster, c.Shard, c.Role, c.Seeds = true, "s", role, seeds
+		if addr != "" {
+			c.Addr = addr
+		}
+		return start(t, c)
+	}
+	c := baseConfig("other") // a seed that stays, in a shard of its own
+	c.Cluster = true
+	other := start(t, c)
+	p := mk("p", "primary", "", other.Addr())
+	r := mk("r", "replica", "", other.Addr())
+	eventually(t, 10*time.Second, "replica in sync", func() bool { return r.Replication.Stats().LinkUp && len(p.Cluster.View().Alive) == 3 })
+	mine := 0
+	eventually(t, 10*time.Second, "both shards on the ring", func() bool { return p.Cluster.View().Ring.Len() == 2 })
+	for i := range 500 {
+		if k := fmt.Sprint("k", i); p.Cluster.View().Ring.OwnerString(k) == "s" {
+			set(t, p, k, "v")
+			mine++
+		}
+	}
+	// The next node follows when the others know that the one before is back, but not when it has its data again.
+	known := func() bool {
+		return len(p.Cluster.View().Alive) == 3 && len(r.Cluster.View().Alive) == 3 && len(other.Cluster.View().Alive) == 3
+	}
+	for range 3 {
+		eventually(t, 10*time.Second, "all nodes known", known)
+		addr := p.Addr()
+		leave(t, p)
+		p = mk("p", "primary", addr, other.Addr())
+		eventually(t, 10*time.Second, "all nodes known", known)
+		addr = r.Addr()
+		leave(t, r) // has everything, and p has nothing yet
+		r = mk("r", "replica", addr, other.Addr())
+	}
+	eventually(t, 20*time.Second, "all keys on both nodes", func() bool {
+		return p.Store.Len() == mine && r.Store.Len() == mine && other.Store.Len() == 0
+	})
+}
+
+// A replica that is asked to leave when its primary has just left is the only one with the data.
+func TestReplicaWithTheLastCopyHandsItOver(t *testing.T) {
+	mk := func(id, shard, role string, seeds ...string) *Node {
+		c := baseConfig(id)
+		c.Cluster, c.Shard, c.Role, c.Seeds = true, shard, role, seeds
+		return start(t, c)
+	}
+	other := mk("other", "o", "primary")
+	p := mk("p", "s", "primary", other.Addr())
+	r := mk("r", "s", "replica", other.Addr())
+	waitConverged(t, []*Node{other, p, r}, 2)
+	eventually(t, 10*time.Second, "replica in sync", func() bool { return r.Replication.Stats().LinkUp })
+	for i := range 300 {
+		set(t, p, fmt.Sprint("k", i), "v")
+	}
+	leave(t, p)
+	leave(t, r)
+	eventually(t, 10*time.Second, "all keys on the last node", func() bool { return other.Store.Len() == 300 })
+}
+
+// If everybody leaves, there is nobody to wait for.
+func TestShutdownOfTheWholeClusterIsQuick(t *testing.T) {
+	p, rs := startShard(t)
+	set(t, p, "k", "v")
+	begin := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	var wg sync.WaitGroup
+	for _, n := range append(rs, p) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = n.Shutdown(ctx) // the last one cannot hand over anything, and says so
+		}()
+	}
+	wg.Wait()
+	if took := time.Since(begin); took > 5*time.Second {
+		t.Errorf("took %v", took)
 	}
 }

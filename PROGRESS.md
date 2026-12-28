@@ -108,6 +108,30 @@ Mixed versions: nodes without these changes ignore the new gossip fields. A clus
 
 Test status: 141 top-level Go tests + 3 fuzz targets passing with -race, golangci-lint clean.
 
+## Data loss in planned restarts, found by simulation (Dec 26)
+
+The simulator now also shuts nodes down with SIGTERM, one after the other.
+
+Fixed:
+- A primary said goodbye without waiting for its replicas, so the last writes were lost, or everything if its only
+  replica had just been restarted itself. `Cluster.handOver` waits for a replica with all of the data.
+- A replica that left while its primary was away took the only copy along (`Cluster.holdsLastCopy`).
+- A primary without a replica gave up after the first failed attempt to move its keys (`Cluster.evacuate`).
+- Two nodes with different views of the ring could send each other the same key, and both deleted it. Only the
+  owner accepts a key now (`Cluster.cmdRestore`).
+- The rebalancer of a primary that had just handed over could move keys to its successor and delete them, and the successor,
+  still following, deleted them as well (`evacuating` in `Cluster.rebalance`).
+- A replica could copy half of the keyspace from a primary that was moving its keys away (`Manager.Refuse`).
+- A replica that had lost its link a few times waited up to 5 s before each later attempt, also after it had been in
+  sync in between.
+- A shutdown in the middle of a failover took a stale view for its role (`Cluster.failoverMu`).
+- A connection that was accepted while the server closed kept `Close` waiting until its time was up.
+
+Known limits: if a whole shard is stopped at the same time, its data is gone. There is no consensus about the layout, so nodes that
+leave before the others have heard that the last one is back can still lose keys.
+
+Test status: 150 top-level Go tests + 3 fuzz targets passing with -race, golangci-lint clean.
+
 ## Next steps
 
 1. Let a demoted primary continue too, when it wrote nothing past the switch offset (Redis does). Needs proof

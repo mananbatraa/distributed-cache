@@ -123,6 +123,8 @@ type Manager struct {
 	active atomic.Bool
 	// quiet stops heartbeats while this primary hands its shard over.
 	quiet atomic.Bool
+	// refusing is set for good once this primary gives its keys away.
+	refusing atomic.Bool
 
 	followMu     sync.Mutex
 	followCancel context.CancelFunc
@@ -232,6 +234,18 @@ func (m *Manager) Progress() (id string, offset int64, from Term) {
 // the handover could put a replica ahead of the one being promoted and cost
 // it a full sync. Changing role starts them again.
 func (m *Manager) Quiesce() { m.quiet.Store(true) }
+
+// Refuse disconnects all replicas and accepts no more. A primary calls it before it
+// gives its keys to other shards and leaves: a replica that follows such a move only
+// for a part of the way would take what is left for the whole keyspace.
+func (m *Manager) Refuse() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.refusing.Store(true)
+	for s := range m.streams {
+		s.close()
+	}
+}
 
 // Offset is the replication offset (bytes of stream produced, or applied on
 // a replica, under the current replication ID).
@@ -402,6 +416,10 @@ func (m *Manager) cmdPsync(c *server.Conn, args [][]byte) {
 		c.W().Error("ERR this node is a replica: chained replication is not supported")
 		return
 	}
+	if m.refusing.Load() {
+		c.W().Error("ERR this node is leaving")
+		return
+	}
 	wantID, wantOff := "?", int64(-1)
 	if len(args) == 3 {
 		wantID = string(args[1])
@@ -426,6 +444,9 @@ func (m *Manager) cmdPsync(c *server.Conn, args [][]byte) {
 	}
 	regOffset := m.backlog.end
 	m.streams[s] = struct{}{}
+	if m.refusing.Load() { // since the check above
+		s.close()
+	}
 	if partial && len(missing) > 0 {
 		s.push(entry{shard: -1, data: missing, end: regOffset})
 	}
@@ -711,9 +732,13 @@ func (m *Manager) Close() {
 }
 
 func (m *Manager) followLoop(ctx context.Context, addr string, term Term) {
-	backoff := 100 * time.Millisecond
+	const first = 100 * time.Millisecond
+	backoff := first
 	for {
 		err := m.syncOnce(ctx, addr, term)
+		if m.linkUp.Load() {
+			backoff = first // it was in sync, so this is new trouble
+		}
 		m.linkUp.Store(false)
 		m.syncing.Store(false)
 		if ctx.Err() != nil {

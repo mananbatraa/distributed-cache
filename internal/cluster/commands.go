@@ -38,7 +38,15 @@ func (c *Cluster) cmdGossip(conn *server.Conn, args [][]byte) {
 // cmdRestore installs a migrated key unless the key already exists:
 // DCACHE.RESTORE key expire-at-ms value. Replies 1 if stored, 0 if the
 // existing value was kept. An already expired key counts as handled.
+//
+// The sender deletes its copy after either answer, so only the owner of the key may
+// give one. Otherwise two nodes that disagree about the owner for a moment could
+// send each other the same key, and both would delete it.
 func (c *Cluster) cmdRestore(conn *server.Conn, args [][]byte) {
+	if !c.view.Load().Owns(args[1]) {
+		conn.W().Error("TRYAGAIN this node does not serve the key")
+		return
+	}
 	at, err := strconv.ParseInt(string(args[2]), 10, 64)
 	if err != nil || at < 0 {
 		conn.W().Error("ERR invalid expire time")
