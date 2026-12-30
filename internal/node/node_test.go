@@ -497,6 +497,30 @@ func TestCrashPromotesMostUpToDateReplicaAndOthersContinue(t *testing.T) {
 	}
 }
 
+// A write that WAIT confirmed must survive the crash of the primary, although
+// only one of three replicas has it and nothing else says which one.
+func TestConfirmedWritesSurviveACrash(t *testing.T) {
+	p, rs := startShard(t)
+	rs[0].Replication.BecomeReplica("")
+	rs[2].Replication.BecomeReplica("")
+	ctx := context.Background()
+	eventually(t, 5*time.Second, "one replica left", func() bool { return p.Replication.Stats().Replicas == 1 })
+	cn := client(t, p.Addr()).Conn()
+	defer cn.Close()
+	for i := range 100 {
+		if err := cn.Set(ctx, fmt.Sprint("k", i), "v", 0).Err(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n, err := cn.Wait(ctx, 1, 5*time.Second).Result(); err != nil || n != 1 {
+		t.Fatalf("WAIT: %d, %v", n, err)
+	}
+	p.Kill() // at once
+	eventually(t, 15*time.Second, "the other replicas have every confirmed write", func() bool {
+		return rs[0].Cluster.View().Primaries["s"].ID == "r2" && rs[0].Store.Len() == 100 && rs[2].Store.Len() == 100
+	})
+}
+
 func TestGracefulLeaveHandsOverWithoutFullSync(t *testing.T) {
 	p, rs := startShard(t)
 	for i := range 300 {

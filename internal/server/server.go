@@ -5,6 +5,7 @@
 package server
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -75,6 +76,9 @@ type Server struct {
 	started    time.Time
 
 	readOnly   atomic.Bool
+	term       atomic.Uint64 // goes up when the server stops accepting writes
+	ctx        context.Context
+	cancel     context.CancelFunc
 	nextID     atomic.Int64
 	totalConns atomic.Uint64
 	totalCmds  atomic.Uint64
@@ -106,6 +110,8 @@ func New(cfg Config) *Server {
 	if s.log == nil {
 		s.log = slog.New(slog.DiscardHandler)
 	}
+	s.term.Store(1)
+	s.ctx, s.cancel = context.WithCancel(context.Background())
 	registerBuiltins(s)
 	return s
 }
@@ -117,7 +123,11 @@ func (s *Server) Store() *store.Store { return s.store }
 func (s *Server) SetRouter(r Router) { s.router = r }
 
 // SetReadOnly makes the server reject write commands (replica mode).
-func (s *Server) SetReadOnly(ro bool) { s.readOnly.Store(ro) }
+func (s *Server) SetReadOnly(ro bool) {
+	if was := s.readOnly.Swap(ro); ro && !was {
+		s.term.Add(1)
+	}
+}
 
 // ReadOnly reports whether writes are rejected.
 func (s *Server) ReadOnly() bool { return s.readOnly.Load() }
@@ -201,6 +211,7 @@ func (s *Server) handle(nc net.Conn) {
 func (s *Server) Close(ctx context.Context) error {
 	s.mu.Lock()
 	s.closed.Store(true)
+	s.cancel()
 	for _, l := range s.listeners {
 		_ = l.Close()
 	}
@@ -239,6 +250,9 @@ type Conn struct {
 	readonly bool // READONLY was sent: reads may be served by a replica
 	lastCmd  string
 	keyBuf   [4][]byte // reused backing array for a command's keys
+	// writeTerm is the server's term at the first write that WAIT has not
+	// confirmed yet, 0 if there is none.
+	writeTerm uint64
 }
 
 func newConn(s *Server, nc net.Conn) *Conn {
@@ -270,6 +284,49 @@ func (c *Conn) Hijack() (net.Conn, *resp.Reader, *resp.Writer) {
 	c.hijacked = true
 	return c.nc, c.r, c.w
 }
+
+// Block prepares the connection for a handler that waits for something other
+// than the client. It sends the replies to earlier commands of the pipeline, which
+// the client may need, and returns a context that ends when the client
+// disconnects or the server closes. The handler must call stop before it returns.
+func (c *Conn) Block() (ctx context.Context, stop func()) {
+	ctx, cancel := context.WithCancel(c.srv.ctx)
+	if c.w.Flush() != nil {
+		cancel()
+		return ctx, func() {}
+	}
+	watching := make(chan struct{})
+	go func() {
+		defer close(watching)
+		for {
+			// Further commands may arrive; they stay in the buffer. Once it is
+			// full, a disconnect goes unnoticed until the handler is done.
+			if err := c.r.AwaitInput(); err != nil {
+				if !errors.Is(err, bufio.ErrBufferFull) {
+					cancel()
+				}
+				return
+			}
+		}
+	}()
+	return ctx, func() {
+		_ = c.nc.SetReadDeadline(time.Unix(1, 0))
+		<-watching
+		_ = c.nc.SetReadDeadline(time.Time{})
+		cancel()
+	}
+}
+
+// LostWrites reports whether the server was demoted since the client's first
+// write that has not been confirmed. Such a write may be gone, even if the server
+// accepts writes again.
+func (c *Conn) LostWrites() bool {
+	return c.writeTerm != 0 && c.writeTerm != c.srv.term.Load()
+}
+
+// ForgetWrites starts a new set of unconfirmed writes: the client has been told
+// what became of the earlier ones.
+func (c *Conn) ForgetWrites() { c.writeTerm = 0 }
 
 func (c *Conn) serve() {
 	defer func() {
@@ -388,6 +445,9 @@ func (s *Server) dispatch(c *Conn, args [][]byte) *Command {
 	var keys [][]byte
 	if cmd.FirstKey != 0 && (s.router != nil || cmd.Write) {
 		keys = cmd.keys(args, c.keyBuf[:0])
+	}
+	if cmd.Write && c.writeTerm == 0 {
+		c.writeTerm = s.term.Load() // before the checks, so a demotion after them shows
 	}
 	// In cluster mode keyed writes are redirected to the primary instead.
 	if cmd.Write && s.readOnly.Load() && (s.router == nil || len(keys) == 0) {

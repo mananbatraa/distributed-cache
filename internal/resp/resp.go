@@ -93,6 +93,15 @@ func NewReader(r io.Reader) *Reader {
 // uses it to batch replies to pipelined requests into one flush.
 func (r *Reader) Buffered() int { return r.r.Buffered() }
 
+// AwaitInput blocks until more bytes arrive than are buffered already, without
+// consuming any. It returns bufio.ErrBufferFull if there is no room for more. A
+// read deadline on the connection ends it with that error and leaves the reader
+// usable.
+func (r *Reader) AwaitInput() error {
+	_, err := r.r.Peek(r.r.Buffered() + 1)
+	return err
+}
+
 // ReadCommand reads one client request and returns its arguments. It
 // accepts both RESP arrays of bulk strings and inline commands
 // ("SET k v\r\n"). Empty inline lines yield a nil slice and no error.
