@@ -34,6 +34,10 @@ for i in 1 2 3; do
   wait_for "replica$i in sync" bash -c "[ \"\$(docker compose run --rm -T cli redis-cli -h replica$i dbsize 2>/dev/null | tr -d '\r')\" = \"\$(docker compose run --rm -T cli redis-cli -h node$i dbsize 2>/dev/null | tr -d '\r')\" ]"
 done
 
+for n in node1 node2 node3; do
+  [ "$(cli -h $n WAIT 1 5000 | tr -d '\r')" = "1" ] || fail "WAIT on $n"
+done
+
 echo "--- redis-benchmark --cluster"
 docker compose run --rm -T cli redis-benchmark --cluster -h node1 -t set,get -n 20000 -q 2>/dev/null | tr '\r' '\n' | grep -E '^(SET|GET):' | grep 'requests per second' || fail "benchmark"
 

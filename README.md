@@ -18,6 +18,8 @@ unchanged, and that scales out over a cluster of nodes:
   `ClusterClient`, `redis-cli -c`, `redis-benchmark --cluster`).
 - **Primary-replica replication**: full sync spliced onto a live change stream
   without pausing writes, replica lag tracking, read scaling with `READONLY`.
+- **Synchronous writes on request**: `WAIT numreplicas timeout` returns once that
+  many replicas have confirmed the client's writes; the SDK has `SetSync`.
 - **Automatic failover**: gossip-based failure detection, promotion of the most
   up-to-date replica with epochs, the other replicas continue from it without a
   full sync, and a returning old primary demotes itself and resyncs.
@@ -88,6 +90,7 @@ Or with the dcache SDK, which routes with the ring itself:
 ```go
 c, err := client.New(ctx, client.Options{Seeds: []string{"node1:6379"}, ReadFromReplicas: true})
 err = c.Set(ctx, "user:42", []byte("alice"), time.Hour)
+err = c.SetSync(ctx, "order:7", []byte("paid"), 0, 1, time.Second) // on a replica too, or an error
 vals, err := c.MGet(ctx, "user:1", "user:2", "user:3") // one pipeline per shard, in parallel
 ```
 
@@ -218,6 +221,31 @@ loopback:
 
 (`go test ./internal/replication -run '^$' -bench ResyncAfterFailover`)
 
+**WAIT: knowing that a write has a second copy.** Replication is asynchronous, so
+an `OK` alone says nothing about a crash one millisecond later. After `WAIT 1 1000`
+answers `1`, a replica has every write the client made on that connection, and
+since failover promotes the replica that is furthest in the primary's history, the
+writes survive the loss of the primary as long as a replica that confirmed them does.
+
+- `WAIT` compares the replicas' acknowledged offsets with the offset after the last
+  write. Replicas acknowledge once a second, which is too slow to wait for, so
+  `WAIT` sends a `PING` down the stream and replicas answer that at once: `SET` plus
+  `WAIT 1` takes 86 µs on loopback
+  (`go test ./internal/replication -run '^$' -bench 'Wait$'`). One `PING` serves
+  all clients that wait for the same offset. Redis uses `REPLCONF GETACK` for this,
+  but replicas of an older dcache version would reject an unknown command and
+  resync; to a `PING` they just answer later.
+- The target may include writes of other clients, but it is fixed when `WAIT`
+  starts, so a busy node does not hold anybody up.
+- A primary that is demoted ends the wait with `-UNBLOCKED`. The same error comes if it
+  was demoted *and promoted again* between the write and the `WAIT`: the write may
+  have been dropped in between, although the replicas are in step. `SetSync` then
+  writes the value again.
+- A blocked client that disconnects is noticed at once, also with timeout 0.
+
+It is not consensus: a `WAIT` that times out does not undo the write, and a
+partition can still produce two primaries, of which one loses its writes.
+
 **Approximated LRU.** Each of 64 lock shards keeps an exact LRU list; when
 memory is over the limit, the evictor samples the LRU tails of 5 random
 shards and evicts the oldest one. This is the same idea as Redis' sampled
@@ -307,7 +335,7 @@ retried `INCR`s are at-least-once.
 ### Consistency trade-offs (it is a cache)
 
 - Replication is asynchronous: a primary crash can lose its last
-  acknowledged writes, and replica reads (`READONLY`) can be slightly stale.
+  acknowledged writes unless the client confirmed them with `WAIT`, and replica reads (`READONLY`) can be slightly stale.
 - Failure detection has no quorum, so a network partition can produce two
   primaries for a shard until it heals; the higher epoch then wins and the
   other side's writes are discarded.
@@ -449,7 +477,8 @@ their TTLs and none are lost, shut a node down and check its keys are handed
 off, and kill a primary to check its replica takes over with the data and the
 old primary rejoins as a replica. With three replicas, a crash must promote the
 one that has the last writes and the others must follow it without a second full
-sync, also when the replica is promoted while clients are writing.
+sync, also when the replica is promoted while clients are writing. Another test kills
+the primary right after `WAIT` and expects every confirmed write on all replicas.
 
 ## Project status
 
