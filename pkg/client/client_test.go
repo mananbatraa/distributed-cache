@@ -236,3 +236,42 @@ func TestNewFailsWithoutSeeds(t *testing.T) {
 		t.Fatal("expected error for unreachable seed")
 	}
 }
+
+func TestSetSync(t *testing.T) {
+	ctx := context.Background()
+	ps, rs := startCluster(t, 2, true)
+	// WAIT may take longer than an ordinary command.
+	c, err := client.New(ctx, client.Options{Seeds: []string{ps[0].Addr()}, ReadTimeout: 200 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	eventually(t, "replicas in sync", func() bool {
+		return rs[0].Replication.Stats().LinkUp && rs[1].Replication.Stats().LinkUp
+	})
+	for i := range 50 {
+		k := fmt.Sprint("k", i)
+		if err := c.SetSync(ctx, k, []byte("v"), 0, 1, 5*time.Second); err != nil {
+			t.Fatal(err)
+		}
+		// No waiting here: that is the point.
+		if rs[0].Store.Len()+rs[1].Store.Len() != i+1 {
+			t.Fatalf("%s is confirmed but not on a replica", k)
+		}
+	}
+
+	start := time.Now()
+	err = c.SetSync(ctx, "k0", []byte("w"), 0, 2, 400*time.Millisecond)
+	if !errors.Is(err, client.ErrNotReplicated) {
+		t.Fatalf("two of one replicas: %v", err)
+	}
+	if d := time.Since(start); d < 400*time.Millisecond || d > 3*time.Second {
+		t.Fatalf("gave up after %v", d)
+	}
+	if v, err := c.Get(ctx, "k0"); err != nil || string(v) != "w" {
+		t.Fatalf("the primary has stored it: %q, %v", v, err)
+	}
+	if c.SetSync(ctx, "k", nil, 0, 0, time.Second) == nil || c.SetSync(ctx, "k", nil, 0, 1, 0) == nil {
+		t.Fatal("bad arguments accepted")
+	}
+}

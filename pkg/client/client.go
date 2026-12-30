@@ -33,6 +33,10 @@ import (
 // ErrNotFound is returned by Get for a missing key.
 var ErrNotFound = errors.New("dcache: key not found")
 
+// ErrNotReplicated is returned by SetSync when too few replicas confirmed the
+// write in time. The primary has stored it, and replicas may still receive it.
+var ErrNotReplicated = errors.New("dcache: write not confirmed by enough replicas")
+
 // Options configures a Client.
 type Options struct {
 	// Seeds are node addresses used to discover the topology.
@@ -246,8 +250,11 @@ func isRetryable(err error) (movedTo string, retry bool) {
 		}
 		return "", true
 	}
-	if strings.HasPrefix(msg, "CLUSTERDOWN") || strings.HasPrefix(msg, "READONLY") {
+	if strings.HasPrefix(msg, "CLUSTERDOWN") || strings.HasPrefix(msg, "READONLY") || strings.HasPrefix(msg, "UNBLOCKED") {
 		return "", true
+	}
+	if errors.Is(err, ErrNotReplicated) {
+		return "", false
 	}
 	var re redis.Error
 	if errors.As(err, &re) {
@@ -341,6 +348,61 @@ func (c *Client) Set(ctx context.Context, key string, value []byte, ttl time.Dur
 		return n.Set(ctx, key, value, ttl).Err()
 	})
 }
+
+// defaultTimeout is go-redis' read and write timeout.
+const defaultTimeout = 3 * time.Second
+
+// SetSync is Set, but returns only once replicas of the shard have confirmed that
+// they have the value, so that it survives the loss of the primary. If fewer than
+// the given number did within timeout, the error is ErrNotReplicated. If the primary
+// was replaced while waiting, the value is written again to the new one.
+func (c *Client) SetSync(ctx context.Context, key string, value []byte, ttl time.Duration, replicas int, timeout time.Duration) error {
+	if replicas < 1 {
+		return errors.New("dcache: SetSync needs at least one replica")
+	}
+	if timeout < time.Millisecond {
+		return errors.New("dcache: SetSync needs a timeout of at least 1ms")
+	}
+	io := c.opts.ReadTimeout
+	if io == 0 {
+		io = defaultTimeout
+	}
+	if io > 0 { // negative means none
+		io += timeout
+	}
+	return c.do(ctx, key, true, func(n *redis.Client) error {
+		// WAIT is about the writes of its own connection, which a pipeline shares.
+		var set *redis.StatusCmd
+		var wait *redis.Cmd
+		_, err := n.WithTimeout(io).Pipelined(ctx, func(p redis.Pipeliner) error {
+			set = p.Set(ctx, key, value, ttl)
+			wait = p.Do(ctx, "WAIT", replicas, timeout.Milliseconds())
+			return nil
+		})
+		if set.Err() != nil {
+			return set.Err()
+		}
+		if err != nil {
+			return err
+		}
+		acked, err := wait.Int()
+		if err != nil {
+			return err
+		}
+		if acked < replicas {
+			return notReplicatedError{acked: acked, want: replicas}
+		}
+		return nil
+	})
+}
+
+type notReplicatedError struct{ acked, want int }
+
+func (e notReplicatedError) Error() string {
+	return fmt.Sprintf("%v: %d of %d", ErrNotReplicated, e.acked, e.want)
+}
+
+func (e notReplicatedError) Unwrap() error { return ErrNotReplicated }
 
 // SetNX stores value only if key does not exist and reports whether it did.
 func (c *Client) SetNX(ctx context.Context, key string, value []byte, ttl time.Duration) (bool, error) {
