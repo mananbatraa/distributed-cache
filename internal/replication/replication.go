@@ -32,8 +32,9 @@
 // which history they follow from now on. A replica that got further than the
 // promoted one holds writes that history lacks and needs a full sync.
 //
-// Replicas acknowledge their offset every second (REPLCONF ACK), which the
-// primary reports as replication lag. A replica that falls more than
+// Replicas acknowledge their offset every second and after every PING (REPLCONF
+// ACK). The primary reports it as replication lag, and WAIT (see wait.go) uses it
+// to tell a client that its writes have arrived. A replica that falls more than
 // OutputLimit bytes behind is disconnected and resynchronises, like Redis'
 // client-output-buffer-limit for replicas.
 package replication
@@ -121,6 +122,11 @@ type Manager struct {
 	// active is set once a replica has connected since the last ID change;
 	// until then there is nobody to keep history for. Written under mu.
 	active atomic.Bool
+	// writeEnd is the offset after the last write in the stream, pingEnd the
+	// one after the last PING. Both are guarded by mu.
+	writeEnd, pingEnd int64
+	waiters           map[*waiter]struct{} // guarded by mu
+	nWaiters          atomic.Int32
 	// quiet stops heartbeats while this primary hands its shard over.
 	quiet atomic.Bool
 	// refusing is set for good once this primary gives its keys away.
@@ -167,7 +173,7 @@ func New(cfg Config) *Manager {
 	}
 	return &Manager{
 		cfg: cfg, log: cfg.Logger, replID: newReplID(), backlog: newBacklog(cfg.BacklogSize),
-		streams: map[*stream]struct{}{},
+		streams: map[*stream]struct{}{}, waiters: map[*waiter]struct{}{},
 	}
 }
 
@@ -191,6 +197,7 @@ func (m *Manager) Attach(st *store.Store, srv *server.Server) {
 	srv.Register(&server.Command{Name: "replconf", Arity: -2, Handler: cmdReplconf})
 	srv.Register(&server.Command{Name: "replicaof", Arity: 3, Handler: m.cmdReplicaof})
 	srv.Register(&server.Command{Name: "slaveof", Arity: 3, Handler: m.cmdReplicaof})
+	srv.Register(&server.Command{Name: "wait", Arity: 3, Handler: m.cmdWait})
 	srv.Register(&server.Command{Name: "role", Arity: 1, Handler: m.cmdRole})
 	m.stopPing, m.pingDone = make(chan struct{}), make(chan struct{})
 	go m.pingLoop()
@@ -268,6 +275,7 @@ func (m *Manager) Publish(e store.Effect) {
 	m.mu.Lock()
 	if m.active.Load() {
 		m.appendLocked(en)
+		m.writeEnd = m.backlog.end
 	}
 	m.mu.Unlock()
 }
@@ -300,11 +308,17 @@ func (m *Manager) pingLoop() {
 			}
 			m.mu.Lock()
 			if m.active.Load() { // not demoted in the meantime
-				m.appendLocked(entry{shard: -1, data: pingCmd})
+				m.pingLocked()
 			}
 			m.mu.Unlock()
 		}
 	}
+}
+
+// pingLocked sends a PING, which replicas acknowledge at once.
+func (m *Manager) pingLocked() {
+	m.appendLocked(entry{shard: -1, data: pingCmd})
+	m.pingEnd = m.backlog.end
 }
 
 // encodeEffect appends the RESP command that reproduces e.
@@ -496,6 +510,7 @@ func (m *Manager) readAcks(s *stream, r *resp.Reader) {
 			if n, err := strconv.ParseInt(string(args[2]), 10, 64); err == nil {
 				s.acked.Store(n)
 				s.ackTime.Store(time.Now().UnixMilli())
+				m.wakeWaiters()
 			}
 		}
 	}
@@ -662,6 +677,7 @@ func (m *Manager) setRole(replica bool, addr string, term Term) {
 		m.replID2, m.secondOffset = "", 0
 		m.active.Store(false)
 	}
+	m.failWaitersLocked()
 	// Drop our own replicas: chained replication is not supported.
 	for s := range m.streams {
 		s.close()
@@ -698,6 +714,7 @@ func (m *Manager) startOwnHistory() {
 	}
 	m.replID = newReplID()
 	m.inHistory = false
+	m.writeEnd, m.pingEnd = m.backlog.end, 0
 }
 
 // PrimaryAddr is the primary being followed, or "".
@@ -836,7 +853,18 @@ func (m *Manager) syncOnce(ctx context.Context, addr string, term Term) error {
 		m.log.Info("full sync started", "primary", addr)
 	}
 
-	// ACK sender.
+	// ACK sender. ackNow asks for one ahead of time: a client of the primary
+	// may be blocked in WAIT.
+	ackNow := make(chan struct{}, 1)
+	requestAck := func() {
+		select {
+		case ackNow <- struct{}{}:
+		default:
+		}
+	}
+	if inSync {
+		requestAck()
+	}
 	ackCtx, ackCancel := context.WithCancel(ctx)
 	defer ackCancel()
 	go func() {
@@ -847,12 +875,13 @@ func (m *Manager) syncOnce(ctx context.Context, addr string, term Term) error {
 			case <-ackCtx.Done():
 				return
 			case <-t.C:
-				w.Command([]byte("REPLCONF"), []byte("ACK"), strconv.AppendInt(nil, m.appliedOffset.Load(), 10))
-				_ = nc.SetWriteDeadline(time.Now().Add(5 * time.Second))
-				if w.Flush() != nil {
-					_ = nc.Close()
-					return
-				}
+			case <-ackNow:
+			}
+			w.Command([]byte("REPLCONF"), []byte("ACK"), strconv.AppendInt(nil, m.appliedOffset.Load(), 10))
+			_ = nc.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			if w.Flush() != nil {
+				_ = nc.Close()
+				return
 			}
 		}
 	}()
@@ -880,12 +909,16 @@ func (m *Manager) syncOnce(ctx context.Context, addr string, term Term) error {
 			m.inHistory = true
 			m.mu.Unlock()
 			m.appliedOffset.Store(syncedAt)
+			requestAck()
 		case inSync:
 			// Commands are encoded canonically, so encoding the arguments
 			// again yields the primary's bytes.
 			scratch = appendCommand(scratch[:0], args...)
 			if err := m.recordApplied(scratch, consumed()-base); err != nil {
 				return err
+			}
+			if len(args) == 1 { // PING
+				requestAck()
 			}
 			if cap(scratch) > maxScratch {
 				scratch = nil

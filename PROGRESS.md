@@ -132,6 +132,21 @@ leave before the others have heard that the last one is back can still lose keys
 
 Test status: 150 top-level Go tests + 3 fuzz targets passing with -race, golangci-lint clean.
 
+## Synchronous writes with WAIT (Dec 30)
+
+Done:
+- `WAIT numreplicas timeout` (`internal/replication/wait.go`): waits for replica ACKs up to the offset of the last write.
+  It sends a PING when needed, and replicas now acknowledge every PING, and the end of a sync, at once. Old replicas
+  still work and answer with their next periodic ACK.
+- `-UNBLOCKED` if the node was demoted since the connection's first unconfirmed write (`Conn.LostWrites`, `Server.term`).
+- `Conn.Block` for handlers that block: flushes earlier replies, notices a client disconnect and a server close.
+- SDK `SetSync`, with `ErrNotReplicated` when too few replicas confirmed in time.
+- `BenchmarkWait`: SET + WAIT 1 takes 86 us on loopback.
+
+Known limit: after a MOVED for the write, a WAIT in the same pipeline still blocks on the wrong node, up to its timeout.
+
+Test status: 161 top-level Go tests + 3 fuzz targets passing with -race, golangci-lint clean.
+
 ## Next steps
 
 1. Let a demoted primary continue too, when it wrote nothing past the switch offset (Redis does). Needs proof
@@ -140,4 +155,4 @@ Test status: 150 top-level Go tests + 3 fuzz targets passing with -race, golangc
    suspicion path (a primary's replica losing its link + peers agreeing) to cut it.
 3. Tail latency under pipelining is still a few x Redis: try GOGC / GOMEMLIMIT tuning and sampling the
    per-command histogram.
-4. Optional: hash type (HSET/HGET); WAIT for synchronous replication.
+4. Optional: hash type (HSET/HGET); `min-replicas-to-write`.
